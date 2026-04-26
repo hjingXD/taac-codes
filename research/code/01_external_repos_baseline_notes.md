@@ -1,0 +1,297 @@
+# 外部 TAAC2026 代码仓库参考笔记
+
+> 目的：记录公开仓库中与当前 PCVRHyFormer baseline 相关的思路，用于后续实验设计、数据分析和工程优化。当前笔记基于仓库 README / pyproject 可见内容，不等价于完整代码审查。
+
+## 1. 当前本地 baseline 观察
+
+### 训练日志确认
+
+新任务日志显示当前训练配置已经正确生效：
+
+| 项 | 当前值 | 说明 |
+|---|---:|---|
+| `num_epochs` | 10 | 最大训练轮数 |
+| `patience` | 3 | AUC 连续 3 次不提升则早停 |
+| `num_queries` | 2 | 每个序列域生成 2 个 query token |
+| `user_ns_tokens` | 5 | user NS token 数 |
+| `item_ns_tokens` | 2 | item NS token 数 |
+| `emb_skip_threshold` | 1000000 | 超高基数特征不建 embedding |
+| `reinit_sparse_after_epoch` | 2 | 第 2 轮后开始 sparse reinit |
+| `reinit_cardinality_threshold` | 100000 | vocab > 100000 的 embedding 才重置 |
+
+模型结构日志：
+
+```text
+PCVRHyFormer model created: num_ns=8, T=16, d_model=64, rank_mixer_mode=full
+Total parameters: 239,931,649
+Sparse params: 98 tensors, 237,435,776 parameters (Adagrad lr=0.05)
+Dense params: 380 tensors, 2,495,873 parameters (AdamW lr=0.0001)
+```
+
+关键理解：
+
+- **Sparse Embedding 是参数主体**：约 237M / 240M，优化重点不能只看 Transformer/MLP。
+- **`T=16` 满足 `64 % 16 == 0`**：当前 rank mixer full mode 结构合法。
+- **`emb_skip_threshold=1000000` 已生效**：日志显示 `seq_b skipped 1/13`、`seq_c skipped 3/11`，说明若 vocab 超过 100 万，会用零向量替代 embedding，节省显存。
+- **后续需要关注 reinit 日志**：理想情况应出现 `Re-initialized X high-cardinality Embeddings (vocab>100000), kept Y`，其中 `kept` 应明显大于旧配置的 `1`。
+
+## 2. 仓库一：Puiching-Memory/TAAC_2026
+
+地址：https://github.com/Puiching-Memory/TAAC_2026
+
+### 项目定位
+
+该仓库更像一个规范化的实验工作区，而不是单个 notebook/baseline：
+
+- 使用 `src/taac2026` 包结构。
+- 提供 CLI：`taac-train`、`taac-evaluate`、`taac-search`、`taac-package-train`、`taac-dataset-eda` 等。
+- 使用 `uv` 管理环境，并区分 CPU / CUDA profile。
+- 引入 `optuna` 做搜索，`pytest/hypothesis` 做测试，`rich/loguru` 做工程化输出。
+
+### 数据理解
+
+README 对字段结构的描述很清楚：
+
+| 类别 | 字段理解 |
+|---|---|
+| ID/Label | `user_id`, `item_id`, `label_type`, `label_time`, `timestamp` |
+| User dense | `user_dense_feats_{61,87}` 是用户 embedding 特征；`user_dense_feats_{62-66,89-91}` 与对应 user int 数组对齐 |
+| Item int | 大部分是标量，`item_int_feats_11` 是数组 |
+| 序列域 | `domain_a_seq_{38-46}`、`domain_b_seq_{67-79,88}`、`domain_c_seq_{27-37,47}`、`domain_d_seq_{17-26}` |
+
+对我们的启发：
+
+- 当前 PCVRHyFormer 把 user/item dense 投影成 token，但还没有充分利用 **dense 与 int array 对齐** 这一点。
+- 可以专门做一次 EDA：统计每个 list 特征长度分布、空值比例、vocab size、与 label 的关系。
+- `user_dense_feats_{62-66,89-91}` 可能不是普通 dense，而是与对应离散 id 绑定的数值侧信息，后续可考虑在 tokenizer 内按元素融合。
+
+### 工程启发
+
+该仓库的工程化方向值得参考：
+
+- 用配置文件定义 experiment，而不是分散在 `run.sh`、`train.py`、`infer.py`。
+- 打包训练包用于平台上传，减少漏文件和跨文件参数不一致。
+- 提供 EDA CLI 和搜索 CLI，适合后续系统化调参。
+
+短期可借鉴点：
+
+1. 建一个小型参数快照机制：训练启动时把最终 `args` 写入 ckpt 与 log。
+2. 增加 EDA 脚本，输出 vocab/缺失率/序列长度/label 分布。
+3. 增加配置一致性检查，避免 `train.py` 与 `eval/infer.py` fallback 漂移。
+
+## 3. 仓库二：hojiahao/TAAC2026
+
+地址：https://github.com/hojiahao/TAAC2026
+
+### 项目定位
+
+该仓库提出了一个更激进的 UniRec 架构设想：把序列建模和特征交互统一到一个同构可堆叠 backbone 中。
+
+README 提到融合方向：
+
+| 来源 | 思想 |
+|---|---|
+| OneTrans | 统一分词，S-token 共享参数、NS-token 独立参数 |
+| InterFormer | backbone 前显式 feature cross |
+| HSTU 2.0 | SiLU gated attention、semi-local attention、attention truncation、MoT |
+| DIN | target-aware interest extraction |
+| Kimi | block attention residuals |
+| 本项目 | hybrid attention mask |
+
+### 模型设计启发
+
+该仓库给出的分阶段结构：
+
+1. **统一分词**：每个非序列字段成 token，序列每步 concat 后投影成 token。
+2. **骨干前预处理**：NS token self-attention、target-aware interest、target fusion、MoT。
+3. **统一序列组装**：NS token + 多域序列 token + target/interest/mot token。
+4. **统一 backbone**：hybrid attention mask，让 NS 全双向、序列局部/半局部、target 全可见。
+5. **预测头**：target token 输出接 MLP。
+
+对当前 PCVRHyFormer 的启发：
+
+- 当前模型已经有 query generator + HyFormer block，但 target item 的显式查询能力还可以增强。
+- 可以考虑加入轻量版 DIN：用 item 表征作为 query，对四个行为序列做 target-aware pooling。
+- 可以考虑 NS-token 之间先做一层 self-attention 或 feature cross，再进入 HyFormer。
+- 对长序列可尝试更激进的截断/半局部 attention，而不是固定 `seq_c/seq_d=512` 全量 Transformer。
+
+### 损失函数启发
+
+该仓库提出 `CombinedAUCLoss = WeightedBCE + PairwiseBPR`。
+
+对当前 baseline 的启发：
+
+- 现在只有 BCE / Focal。AUC 是排序指标，BCE 不直接优化排序。
+- 后续可做小实验：
+  - BCE baseline
+  - Focal loss
+  - BCE + sampled pairwise ranking loss
+- 注意 pairwise loss 会增加 batch 内正负样本构造成本，先做轻量版本即可。
+
+### 工程优化启发
+
+README 中列出的优化方向：
+
+| 方向 | 可借鉴点 |
+|---|---|
+| BF16 混合精度 | 当前训练看起来还未启用 AMP，可优先尝试 BF16 autocast |
+| Gradient Checkpointing | 如果加深模型或增大序列长度，可以节省激活显存 |
+| torch.compile | 可能提升推理/训练速度，但平台兼容性需验证 |
+| Warmup + Cosine LR | 当前 AdamW lr 固定，可尝试 warmup/cosine |
+| persistent_workers + prefetch | 当前 DataLoader 可进一步优化 worker 生命周期 |
+| GPU 端累积评估 | 当前 evaluate 最后拼 CPU tensor，可考虑减少同步 |
+| Attention truncation | 深层只处理最近 token，降低长序列成本 |
+
+## 4. 与当前 baseline 的差距地图
+
+| 维度 | 当前 PCVRHyFormer | 外部仓库启发 | 优先级 |
+|---|---|---|---|
+| 配置管理 | `run.sh` + argparse + infer fallback | experiment config / packaging | 高 |
+| 数据分析 | 依赖 schema，缺独立 EDA | EDA CLI、字段结构分析 | 高 |
+| NS tokenization | RankMixer 压缩为 5+2 token | per-field token / feature cross | 中 |
+| 序列建模 | 4 域 Transformer，固定截断 | target-aware pooling、semi-local、truncation | 中 |
+| Loss | BCE/Focal | WeightedBCE + PairwiseBPR | 中 |
+| Optimizer | Embedding Adagrad + Dense AdamW | 混合优化器、warmup/cosine | 中 |
+| 显存/速度 | 无 AMP/compile/checkpoint | BF16、compile、checkpoint | 中 |
+| 平台可靠性 | best_model sidecar 曾出问题 | package-train/输出检查 | 高 |
+
+## 5. 建议的下一批实验
+
+### 实验 A：确认当前修正版 baseline
+
+目标：验证配置修复是否带来更稳定的训练/评估链路。
+
+关注日志：
+
+- `Epoch N Validation | AUC, LogLoss`
+- `earlyStopping counter`
+- `Re-initialized X high-cardinality Embeddings (vocab>100000), kept Y`
+- best_model 目录大小是否大于 0，是否包含 `model.pt`, `train_config.json`, `schema.json`
+
+### 实验 B：Embedding reinit 消融
+
+| 实验 | 参数 |
+|---|---|
+| 当前 | `reinit_after=2`, `threshold=100000` |
+| 关闭 reinit | `reinit_after=999`, `threshold=999999999` |
+| 更激进 MEDA | `reinit_after=1`, `threshold=0` 或低阈值 |
+
+目的：确认 one-epoch / MEDA 机制在该数据上的真实收益。
+
+### 实验 C：序列长度消融
+
+| 实验 | `seq_max_lens` |
+|---|---|
+| 当前 | `seq_a:256,seq_b:256,seq_c:512,seq_d:512` |
+| 省算力 | `seq_a:128,seq_b:128,seq_c:256,seq_d:256` |
+| 更长行为 | `seq_a:256,seq_b:256,seq_c:768,seq_d:768`（若显存允许） |
+
+目的：判断长序列是否贡献主要 AUC，还是只增加训练时间。
+
+### 实验 D：Loss 消融
+
+| 实验 | 参数 |
+|---|---|
+| BCE | `--loss_type bce` |
+| Focal | `--loss_type focal --focal_alpha 0.1 --focal_gamma 2.0` |
+| Pairwise 混合 | 需新增 sampled pairwise loss |
+
+## 6. 数据分析待办
+
+建议后续新增 `research/code/eda_plan.md` 或脚本，至少输出：
+
+1. `label_type` 正负样本比例。
+2. 每个 int/list 特征的 vocab size、缺失率、top value 占比。
+3. 每个序列域长度分布：P50/P90/P99/max。
+4. 序列最近行为时间间隔分布。
+5. `user_id`、`item_id` 重复率和长尾程度。
+6. 被 `emb_skip_threshold` 跳过的字段列表。
+7. `reinit_cardinality_threshold=100000` 下会被重置的字段列表。
+
+## 7. 结论
+
+短期不要急着大改模型。当前最重要的是：
+
+1. 跑通修正版 baseline，并拿到首个有效平台 eval 分数。
+2. 用 EDA 找到 vocab、序列长度、正负样本比例、跳过/重置字段的真实分布。
+3. 做 reinit、seq length、loss 三组低成本消融。
+4. 再考虑引入 target-aware pooling、NS feature cross、BF16/warmup/cosine 等结构或训练优化。
+
+## 8. 实验 A 复盘与单实验推荐（2026-04-27）
+
+### 实验 A 结果
+
+实验 A 已经完成训练和平台 eval：
+
+| 指标 | 结果 |
+|---|---:|
+| 最佳验证 AUC | 0.8571 |
+| 最佳 epoch | 1 |
+| 后续验证 AUC | 0.8289 / 0.8541 / 0.8509 |
+| 平台 eval AUC | 0.797713 |
+| 实际训练 | 4 epoch 后 early stopping |
+
+关键现象：
+
+- 验证集在第 1 个 epoch 达到最佳，后续没有超过第 1 轮。
+- 验证 AUC 从 0.8571 到 0.8289 的跌幅较大，说明训练存在明显震荡或泛化退化。
+- 平台 eval AUC 与验证 AUC 存在较大 gap，说明下一步目标不只是提高 valid AUC，而是降低过拟合并提升测试泛化。
+
+### 对之前代码改动的判断
+
+之前提交中同步 `train.py`、`run.sh`、`eval/infer.py` 的模型配置是必要且合理的：
+
+- `num_queries=2`、`user_ns_tokens=5`、`item_ns_tokens=2` 使 `T=16`，满足 `d_model=64` 下 `64 % 16 == 0`。
+- `emb_skip_threshold=1000000` 避免超高基数序列特征直接创建巨大 embedding，节省显存并降低极端 ID 记忆风险。
+- `reinit_cardinality_threshold=100000` 修复了旧默认 `threshold=0` 导致几乎所有 embedding 被重置的问题。
+- `trainer.py` 中重建 Adagrad 后只恢复未重置 embedding 的 optimizer state，符合 selective reinit 的设计：被重置的高基数 embedding 冷启动，低基数 embedding 保留 Adagrad 历史。
+- checkpoint sidecar 可靠性修复有助于 eval 端优先从 `train_config.json` 和 `schema.json` 重建模型，减少 fallback 配置不一致风险。
+
+这些改动主要解决的是“配置正确性”和“训练机制不明显错误”的问题。实验 A 的退化不说明这些改动错了，而是说明当前超参数仍然偏激进：sparse embedding 参数占绝大多数，`Adagrad lr=0.05` 与 `dropout_rate=0.01` 的组合对高基数推荐特征可能正则不足、更新过快。
+
+### 如果一次只能开一个实验
+
+推荐只开下面这一组：
+
+```bash
+--sparse_lr 0.01 --dropout_rate 0.1 --patience 5
+```
+
+保持其他关键结构不变：
+
+| 参数 | 保持值 |
+|---|---:|
+| `num_queries` | 2 |
+| `user_ns_tokens` | 5 |
+| `item_ns_tokens` | 2 |
+| `d_model` | 64 |
+| `num_hyformer_blocks` | 2 |
+| `num_heads` | 4 |
+| `emb_skip_threshold` | 1000000 |
+| `reinit_sparse_after_epoch` | 2 |
+| `reinit_cardinality_threshold` | 100000 |
+| `loss_type` | bce |
+
+选择这组的理由：
+
+1. **最小改动**：只改 `sparse_lr`、`dropout_rate`、`patience`，不改变模型结构、token 数、loss、序列长度和 eval 兼容配置。
+2. **直接针对主矛盾**：当前 237M / 240M 参数在 sparse embedding，降低 `sparse_lr` 比调整 dense `lr` 更可能稳定训练。
+3. **保留 selective reinit 假设**：不直接关闭 reinit，避免高基数 ID 在多 epoch 中完全记忆训练集；只先降低 reinit 前后 embedding 更新幅度。
+4. **提高泛化而非追求训练 loss**：`dropout_rate=0.1` 同时作用于 backbone、classifier、embedding dropout，其中序列 ID embedding dropout 是 `2 * dropout_rate`，有助于抑制 ID 类特征过拟合。
+5. **patience=5 用于观察曲线**：实验 A 在 4 epoch 早停，单实验条件下建议多给两轮容忍度，判断 AUC 是持续退化还是低 lr 后慢热回升。
+
+预期判断标准：
+
+| 现象 | 结论 |
+|---|---|
+| epoch2 不再大幅跌破 epoch1 | 原配置主要问题是 sparse 更新过快 / 正则不足 |
+| best valid AUC 接近或超过 0.8571，且平台 eval 高于 0.797713 | 当前方向有效，可继续细调 `sparse_lr`、`dropout_rate` |
+| valid AUC 略低但平台 eval 提升 | 泛化改善，优先保留该方向 |
+| epoch2 仍然暴跌 | 下一轮优先做 reinit 消融：关闭 reinit 或推迟 reinit |
+| train loss 明显更高且 valid AUC 全程偏低 | `dropout_rate=0.1` 或 `sparse_lr=0.01` 可能过强，下一轮回退到 `dropout_rate=0.05` 或 `sparse_lr=0.02` |
+
+平台 `script_args` 可直接填写：
+
+```bash
+--sparse_lr 0.01 --dropout_rate 0.1 --patience 5
+```
