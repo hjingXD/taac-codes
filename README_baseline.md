@@ -129,6 +129,44 @@ for epoch in range(num_epochs):
 | `--lr` | 1e-4 | 稠密参数学习率 |
 | `--sparse_lr` | 0.05 | 稀疏 Embedding 学习率 |
 | `--loss_type` | `bce` | BCE / Focal Loss |
+| `--num_epochs` | 10 | 最大训练轮数（早停会提前终止） |
+| `--patience` | 3 | 早停容忍轮数（验证 AUC 不提升） |
+| `--reinit_sparse_after_epoch` | 2 | 从第 N 轮开始每轮重置高基数 Embedding |
+| `--reinit_cardinality_threshold` | 100000 | 仅 vocab_size > 此值的 Embedding 被重置 |
+| `--emb_skip_threshold` | 1000000 | 超过此 vocab_size 的特征不建 Embedding（省显存） |
+
+### ⚠️ 跨文件参数一致性（极易踩坑）
+
+模型配置涉及 **三个文件** 联动，任一不一致都会导致 eval 时 **shape mismatch 或 d_model % T != 0 报错**：
+
+```
+train/run.sh         ← 训练入口，显式传参覆盖 train.py 默认值
+train/train.py       ← argparse 默认值（env 变量 > 显式参数 > 默认值）
+eval/infer.py        ← _FALLBACK_MODEL_CFG（当 ckpt 目录缺 train_config.json 时兜底）
+```
+
+**当前已同步的活跃配置（三者必须一致）：**
+
+| 参数 | run.sh 显式值 | train.py 默认值 | infer.py fallback |
+|---|---|---|---|
+| `ns_tokenizer_type` | `rankmixer` | `rankmixer` | `rankmixer` |
+| `user_ns_tokens` | `5` | `5` | `5` |
+| `item_ns_tokens` | `2` | `2` | `2` |
+| `num_queries` | `2` | `2` | `2` |
+| `emb_skip_threshold` | `1000000` | `1000000` | `1000000` |
+| `d_model` | — | `64` | `64` |
+| `num_hyformer_blocks` | — | `2` | `2` |
+| `num_heads` | — | `4` | `4` |
+
+**一致性检查公式**（`rank_mixer_mode=full` 时生效）：
+```
+d_model % T == 0, 其中 T = num_queries * num_sequences + num_ns
+num_ns = user_ns_tokens + (1 if user_dense>0 else 0)
+       + item_ns_tokens + (1 if item_dense>0 else 0)
+```
+如果 `user_ns_tokens` 或 `num_queries` 在三个文件中不一致，eval 重建模型时 T 值不同，就会触发 `d_model % T != 0` 错误。
+
+**修改任何训练参数后，必须同步更新 `eval/infer.py` 的 `_FALLBACK_MODEL_CFG`。**
 
 ## 六、推理流程（eval/infer.py）
 
@@ -210,6 +248,15 @@ python train.py \
     --num_epochs 10 \
     --device cpu
 ```
+
+### 稀疏 Embedding 重置策略（MEDA 机制）
+
+Baseline 采用快手 MEDA 论文的多 epoch 训练思想：
+
+- **Embedding 层**（稀疏参数，Adagrad）：每个 epoch 结束时，高基数特征（vocab > threshold）的 Embedding 被重新随机初始化，防止同一 ID 被死记硬背。低基数特征（如性别、城市）保留 Adagrad 累积历史，正常收敛。
+- **MLP/Transformer 层**（稠密参数，AdamW）：持续更新，不受 reset 影响。MLP 学习的是 embedding 间的相对关系，不依赖绝对位置。
+
+> **注意**：`reinit_cardinality_threshold` 若设为 `0`，会导致**所有 Embedding**（包括低基数）每轮重置，Adagrad 累积历史全丢，模型性能大幅受损。默认已调整为 `100000`。
 
 ## 十、快速迭代建议
 
