@@ -280,9 +280,7 @@ class PCVRHyFormerRankingTrainer:
         # new best and wrote model.pt. If the score tripped our heuristic
         # but EarlyStopping internally declined to save, skip to avoid
         # creating an empty (sidecar-only) checkpoint directory.
-        if self.early_stopping.best_score != old_best and os.path.exists(
-            self.early_stopping.checkpoint_path
-        ):
+        if os.path.exists(self.early_stopping.checkpoint_path):
             self._save_step_checkpoint(
                 total_step, is_best=True, skip_model_file=True)
 

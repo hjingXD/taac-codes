@@ -56,10 +56,10 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
-    parser.add_argument('--num_epochs', type=int, default=999,
+    parser.add_argument('--num_epochs', type=int, default=10,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
-    parser.add_argument('--patience', type=int, default=5,
+    parser.add_argument('--patience', type=int, default=3,
                         help='Early-stopping patience '
                              '(number of validations without improvement)')
     parser.add_argument('--seed', type=int, default=42,
@@ -90,7 +90,7 @@ def parse_args() -> argparse.Namespace:
                         help='Backbone hidden dimension (output size of each block)')
     parser.add_argument('--emb_dim', type=int, default=64,
                         help='Per-Embedding-table dimension (before projection)')
-    parser.add_argument('--num_queries', type=int, default=1,
+    parser.add_argument('--num_queries', type=int, default=2,
                         help='Number of Query tokens generated independently per sequence domain')
     parser.add_argument('--num_hyformer_blocks', type=int, default=2,
                         help='Number of stacked MultiSeqHyFormerBlock layers')
@@ -149,19 +149,19 @@ def parse_args() -> argparse.Namespace:
                         help='Learning rate for sparse parameters (Adagrad over Embeddings)')
     parser.add_argument('--sparse_weight_decay', type=float, default=0.0,
                         help='Weight decay for sparse parameters (Adagrad over Embeddings)')
-    parser.add_argument('--reinit_sparse_after_epoch', type=int, default=1,
+    parser.add_argument('--reinit_sparse_after_epoch', type=int, default=2,
                         help='Starting from the N-th epoch, at the end of every epoch '
                              're-initialize Embeddings with vocab_size > '
                              '--reinit_cardinality_threshold and rebuild the Adagrad '
                              'optimizer state (cold-restart trick for high-cardinality '
                              'features to reduce overfitting)')
-    parser.add_argument('--reinit_cardinality_threshold', type=int, default=0,
+    parser.add_argument('--reinit_cardinality_threshold', type=int, default=100000,
                         help='Cardinality threshold used by the re-init strategy: '
                              'Embeddings whose vocab_size exceeds this value are reset '
                              'at each epoch end (0 = never reset any Embedding)')
 
     # Embedding construction control.
-    parser.add_argument('--emb_skip_threshold', type=int, default=0,
+    parser.add_argument('--emb_skip_threshold', type=int, default=1000000,
                         help='At model construction time, features whose vocab_size '
                              'exceeds this value get no Embedding and are represented '
                              'by a zero vector at forward time (0 = no skipping; '
@@ -187,10 +187,10 @@ def parse_args() -> argparse.Namespace:
                              'group = project each group to one token, '
                              'rankmixer = concatenate all embeddings then split into '
                              'equal-size chunks (token count is tunable)')
-    parser.add_argument('--user_ns_tokens', type=int, default=0,
+    parser.add_argument('--user_ns_tokens', type=int, default=5,
                         help='Number of user NS tokens in rankmixer mode '
                              '(0 = automatically use the number of user groups)')
-    parser.add_argument('--item_ns_tokens', type=int, default=0,
+    parser.add_argument('--item_ns_tokens', type=int, default=2,
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
 
