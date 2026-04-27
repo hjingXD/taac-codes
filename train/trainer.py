@@ -112,6 +112,20 @@ class PCVRHyFormerRankingTrainer:
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
 
+    def _log_scalar_metrics(
+        self,
+        prefix: str,
+        metrics: Dict[str, float],
+        step: int,
+        log_to_file: bool = False,
+    ) -> None:
+        if log_to_file:
+            formatted = ", ".join(
+                f"{key}={value:.6g}" if np.isfinite(value) else f"{key}={value}"
+                for key, value in sorted(metrics.items())
+            )
+            logging.info(f"{prefix} metrics @ step {step}: {formatted}")
+
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
         ``global_step2500.layer=2.head=4.hidden=64[.best_model]``.
@@ -297,29 +311,31 @@ class PCVRHyFormerRankingTrainer:
             train_pbar = tqdm(enumerate(self.train_loader), total=len(self.train_loader),
                               dynamic_ncols=True)
             loss_sum = 0.0
+            metric_sums: Dict[str, float] = {}
+            metric_count = 0
 
             for step, batch in train_pbar:
-                loss = self._train_step(batch)
+                loss, train_metrics = self._train_step(batch)
                 total_step += 1
                 loss_sum += loss
+                metric_count += 1
+                for key, value in train_metrics.items():
+                    metric_sums[key] = metric_sums.get(key, 0.0) + value
 
-                if self.writer:
-                    self.writer.add_scalar('Loss/train', loss, total_step)
+                self._log_scalar_metrics('TrainStep', train_metrics, total_step)
 
                 train_pbar.set_postfix({"loss": f"{loss:.4f}"})
 
                 # Step-level validation (only when eval_every_n_steps > 0).
                 if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
                     logging.info(f"Evaluating at step {total_step}")
-                    val_auc, val_logloss = self.evaluate(epoch=epoch)
+                    val_auc, val_logloss, val_metrics = self.evaluate(epoch=epoch)
                     self.model.train()
                     torch.cuda.empty_cache()
 
                     logging.info(f"Step {total_step} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
 
-                    if self.writer:
-                        self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                        self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
+                    self._log_scalar_metrics('Valid', val_metrics, total_step, log_to_file=True)
 
                     self._handle_validation_result(total_step, val_auc, val_logloss)
 
@@ -327,17 +343,21 @@ class PCVRHyFormerRankingTrainer:
                         logging.info(f"Early stopping at step {total_step}")
                         return
 
-            logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
+            train_epoch_metrics = {
+                key: value / max(metric_count, 1)
+                for key, value in metric_sums.items()
+            }
+            train_epoch_metrics['loss'] = loss_sum / len(self.train_loader)
+            logging.info(f"Epoch {epoch}, Average Loss: {train_epoch_metrics['loss']}")
+            self._log_scalar_metrics('TrainEpoch', train_epoch_metrics, total_step, log_to_file=True)
 
-            val_auc, val_logloss = self.evaluate(epoch=epoch)
+            val_auc, val_logloss, val_metrics = self.evaluate(epoch=epoch)
             self.model.train()
             torch.cuda.empty_cache()
 
             logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
 
-            if self.writer:
-                self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
+            self._log_scalar_metrics('Valid', val_metrics, total_step, log_to_file=True)
 
             self._handle_validation_result(total_step, val_auc, val_logloss)
 
@@ -356,7 +376,7 @@ class PCVRHyFormerRankingTrainer:
                 old_state: Dict[int, Any] = {}
                 for group in self.sparse_optimizer.param_groups:
                     for p in group['params']:
-                        if p.data_ptr() in self.sparse_optimizer.state:
+                        if p in self.sparse_optimizer.state:
                             old_state[p.data_ptr()] = self.sparse_optimizer.state[p]
 
                 reinit_ptrs = self.model.reinit_high_cardinality_params(self.reinit_cardinality_threshold)
@@ -371,6 +391,8 @@ class PCVRHyFormerRankingTrainer:
                         self.sparse_optimizer.state[p] = old_state[p.data_ptr()]
                         restored += 1
                 logging.info(f"Rebuilt Adagrad optimizer after epoch {epoch}, "
+                             f"old_state candidates={len(old_state)}, "
+                             f"reinit params={len(reinit_ptrs)}, "
                              f"restored optimizer state for {restored} low-cardinality params")
 
     def _make_model_input(self, device_batch: Dict[str, Any]) -> ModelInput:
@@ -397,7 +419,7 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets=seq_time_buckets,
         )
 
-    def _train_step(self, batch: Dict[str, Any]) -> float:
+    def _train_step(self, batch: Dict[str, Any]) -> Tuple[float, Dict[str, float]]:
         """Run a single training step and return the scalar loss value."""
         device_batch = self._batch_to_device(batch)
         label = device_batch['label'].float()
@@ -409,23 +431,35 @@ class PCVRHyFormerRankingTrainer:
         model_input = self._make_model_input(device_batch)
         logits = self.model(model_input)  # (B, 1)
         logits = logits.squeeze(-1)  # (B,)
+        probs = torch.sigmoid(logits.detach())
 
         if self.loss_type == 'focal':
             loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
         else:
             loss = F.binary_cross_entropy_with_logits(logits, label)
         loss.backward()
-        # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug observed
-        # with certain tensor shapes in this project.
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
 
         self.dense_optimizer.step()
         if self.sparse_optimizer is not None:
             self.sparse_optimizer.step()
 
-        return loss.item()
+        metrics = {
+            'loss': float(loss.item()),
+            'label_mean': float(label.detach().mean().item()),
+            'prob_mean': float(probs.mean().item()),
+            'prob_std': float(probs.std(unbiased=False).item()),
+            'logit_mean': float(logits.detach().mean().item()),
+            'logit_std': float(logits.detach().std(unbiased=False).item()),
+            'grad_norm': float(grad_norm.item()),
+            'dense_lr': float(self.dense_optimizer.param_groups[0]['lr']),
+        }
+        if self.sparse_optimizer is not None:
+            metrics['sparse_lr'] = float(self.sparse_optimizer.param_groups[0]['lr'])
 
-    def evaluate(self, epoch: Optional[int] = None) -> Tuple[float, float]:
+        return loss.item(), metrics
+
+    def evaluate(self, epoch: Optional[int] = None) -> Tuple[float, float, Dict[str, float]]:
         """Run validation over ``self.valid_loader`` and return ``(AUC, logloss)``.
 
         NaN predictions (which can arise from exploding gradients) are filtered
@@ -476,7 +510,31 @@ class PCVRHyFormerRankingTrainer:
         else:
             logloss = float('inf')
 
-        return auc, logloss
+        metrics = {
+            'AUC': float(auc),
+            'LogLoss': float(logloss),
+            'num_samples': float(len(probs)),
+            'nan_count': float(nan_mask.sum()),
+        }
+        if len(probs) > 0:
+            metrics.update({
+                'label_mean': float(labels_np.mean()),
+                'prob_mean': float(probs.mean()),
+                'prob_std': float(probs.std()),
+                'prob_min': float(probs.min()),
+                'prob_max': float(probs.max()),
+                'brier': float(np.mean((probs - labels_np) ** 2)),
+            })
+        if len(valid_logits) > 0:
+            valid_logits_np = valid_logits.detach().cpu().numpy()
+            metrics.update({
+                'logit_mean': float(valid_logits_np.mean()),
+                'logit_std': float(valid_logits_np.std()),
+                'logit_min': float(valid_logits_np.min()),
+                'logit_max': float(valid_logits_np.max()),
+            })
+
+        return auc, logloss, metrics
 
     def _evaluate_step(
         self, batch: Dict[str, Any]

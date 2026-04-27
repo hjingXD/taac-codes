@@ -1,7 +1,8 @@
 #!/bin/bash
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
-
+# 【新增】启用 PyTorch 显存碎片优化，防止因碎片导致分配失败
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
@@ -11,8 +12,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --num_workers 8 \
-    --sparse_lr 0.01 \
-    --dropout_rate 0.1 \
+    --num_epochs 10 \
+    --sparse_lr 0.05 \
+    --dropout_rate 0.01 \
     --patience 5 \
     "$@"
 

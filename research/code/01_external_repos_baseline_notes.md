@@ -217,7 +217,7 @@ README 中列出的优化方向：
 3. 做 reinit、seq length、loss 三组低成本消融。
 4. 再考虑引入 target-aware pooling、NS feature cross、BF16/warmup/cosine 等结构或训练优化。
 
-## 8. 实验 A 复盘与单实验推荐（2026-04-27）
+## 8. 实验 A/B 复盘与单实验推荐（2026-04-27）
 
 ### 实验 A 结果
 
@@ -237,6 +237,32 @@ README 中列出的优化方向：
 - 验证 AUC 从 0.8571 到 0.8289 的跌幅较大，说明训练存在明显震荡或泛化退化。
 - 平台 eval AUC 与验证 AUC 存在较大 gap，说明下一步目标不只是提高 valid AUC，而是降低过拟合并提升测试泛化。
 
+### 实验 B 结果
+
+实验 B 只调整：
+
+```bash
+--sparse_lr 0.01 --dropout_rate 0.1 --patience 5
+```
+
+其他结构和 selective reinit 策略保持不变。
+
+| 指标 | 结果 |
+|---|---:|
+| 平台 eval AUC | 约 0.791 |
+| epoch1 valid AUC / LogLoss | 0.854510 / 0.228862 |
+| epoch2 valid AUC / LogLoss | 0.826170 / 0.259480 |
+| epoch3 valid AUC / LogLoss | 0.852282 / 0.232249 |
+| epoch4 valid AUC / LogLoss | 0.850219 / 0.236205 |
+| epoch5 valid AUC / LogLoss | 0.846593 / 0.235312 |
+
+关键现象：
+
+- 平台 eval 从实验 A 的约 `0.797713` 降到约 `0.791`。
+- epoch1 valid AUC 也从实验 A 的 `0.8571` 降到 `0.8545`，说明更低 `sparse_lr` 与更高 `dropout_rate` 可能削弱了有效 embedding 信号。
+- epoch2 仍然暴跌到 `0.8262`，说明问题不是简单由 sparse lr 太大或 dropout 太小造成。
+- 每次 selective reinit 后日志均显示 `restored optimizer state for 0 low-cardinality params`，这比普通超参数问题更可疑。
+
 ### 对之前代码改动的判断
 
 之前提交中同步 `train.py`、`run.sh`、`eval/infer.py` 的模型配置是必要且合理的：
@@ -244,17 +270,17 @@ README 中列出的优化方向：
 - `num_queries=2`、`user_ns_tokens=5`、`item_ns_tokens=2` 使 `T=16`，满足 `d_model=64` 下 `64 % 16 == 0`。
 - `emb_skip_threshold=1000000` 避免超高基数序列特征直接创建巨大 embedding，节省显存并降低极端 ID 记忆风险。
 - `reinit_cardinality_threshold=100000` 修复了旧默认 `threshold=0` 导致几乎所有 embedding 被重置的问题。
-- `trainer.py` 中重建 Adagrad 后只恢复未重置 embedding 的 optimizer state，符合 selective reinit 的设计：被重置的高基数 embedding 冷启动，低基数 embedding 保留 Adagrad 历史。
+- `trainer.py` 中重建 Adagrad 后只恢复未重置 embedding 的 optimizer state，符合 selective reinit 的设计：被重置的高基数 embedding 冷启动，低基数 embedding 保留 Adagrad 历史；但实验 B 暴露出 state restore 可能没有真正生效，需要优先修复或确认。
 - checkpoint sidecar 可靠性修复有助于 eval 端优先从 `train_config.json` 和 `schema.json` 重建模型，减少 fallback 配置不一致风险。
 
-这些改动主要解决的是“配置正确性”和“训练机制不明显错误”的问题。实验 A 的退化不说明这些改动错了，而是说明当前超参数仍然偏激进：sparse embedding 参数占绝大多数，`Adagrad lr=0.05` 与 `dropout_rate=0.01` 的组合对高基数推荐特征可能正则不足、更新过快。
+这些改动主要解决的是“配置正确性”和“训练机制不明显错误”的问题。实验 A/B 的结果说明，下一步不应继续盲目调 `sparse_lr` / `dropout_rate`，而应优先验证 selective reinit 与 Adagrad state restore 是否按预期工作。
 
 ### 如果一次只能开一个实验
 
-推荐只开下面这一组：
+如果已经修复 `trainer.py` 的 Adagrad state restore 逻辑，推荐回到实验 A 原参数：
 
 ```bash
---sparse_lr 0.01 --dropout_rate 0.1 --patience 5
+--sparse_lr 0.05 --dropout_rate 0.01 --patience 3
 ```
 
 保持其他关键结构不变：
@@ -274,24 +300,22 @@ README 中列出的优化方向：
 
 选择这组的理由：
 
-1. **最小改动**：只改 `sparse_lr`、`dropout_rate`、`patience`，不改变模型结构、token 数、loss、序列长度和 eval 兼容配置。
-2. **直接针对主矛盾**：当前 237M / 240M 参数在 sparse embedding，降低 `sparse_lr` 比调整 dense `lr` 更可能稳定训练。
-3. **保留 selective reinit 假设**：不直接关闭 reinit，避免高基数 ID 在多 epoch 中完全记忆训练集；只先降低 reinit 前后 embedding 更新幅度。
-4. **提高泛化而非追求训练 loss**：`dropout_rate=0.1` 同时作用于 backbone、classifier、embedding dropout，其中序列 ID embedding dropout 是 `2 * dropout_rate`，有助于抑制 ID 类特征过拟合。
-5. **patience=5 用于观察曲线**：实验 A 在 4 epoch 早停，单实验条件下建议多给两轮容忍度，判断 AUC 是持续退化还是低 lr 后慢热回升。
+1. **最干净验证**：只修复 optimizer state restore，不同时引入新的超参数变化。
+2. **保留 selective reinit 假设**：继续让高基数 embedding 冷启动，同时让低基数 embedding 保留 Adagrad 历史。
+3. **直接验证关键日志**：`old_state candidates` 和 `restored optimizer state` 应明显大于 0，而不是继续为 0。
+4. **对照实验 A**：结构、数据、参数回到已知 baseline，便于判断修复是否改善 valid/eval。
 
 预期判断标准：
 
 | 现象 | 结论 |
 |---|---|
-| epoch2 不再大幅跌破 epoch1 | 原配置主要问题是 sparse 更新过快 / 正则不足 |
-| best valid AUC 接近或超过 0.8571，且平台 eval 高于 0.797713 | 当前方向有效，可继续细调 `sparse_lr`、`dropout_rate` |
-| valid AUC 略低但平台 eval 提升 | 泛化改善，优先保留该方向 |
-| epoch2 仍然暴跌 | 下一轮优先做 reinit 消融：关闭 reinit 或推迟 reinit |
-| train loss 明显更高且 valid AUC 全程偏低 | `dropout_rate=0.1` 或 `sparse_lr=0.01` 可能过强，下一轮回退到 `dropout_rate=0.05` 或 `sparse_lr=0.02` |
+| `restored` 仍为 0 | state restore 仍未生效，继续查 optimizer state key 或参数匹配 |
+| `restored` 明显大于 0，epoch2 不再大幅跌破 epoch1 | reinit 后丢失低基数 Adagrad 历史是关键问题之一 |
+| `restored` 明显大于 0，但 valid/eval 仍差 | selective reinit 本身可能不适合当前数据，需要做 reinit 消融 |
+| valid 接近或超过 0.8571，且平台 eval 高于 0.797713 | 修复方向有效，可再考虑小幅调参 |
 
-平台 `script_args` 可直接填写：
+如果暂时不能改代码，只能通过平台 `script_args` 做一次参数实验，则推荐关闭 reinit 做消融：
 
 ```bash
---sparse_lr 0.01 --dropout_rate 0.1 --patience 5
+--reinit_sparse_after_epoch 999 --reinit_cardinality_threshold 999999999 --sparse_lr 0.05 --dropout_rate 0.01 --patience 5
 ```
