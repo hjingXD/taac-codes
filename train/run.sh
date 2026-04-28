@@ -11,13 +11,17 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
+    --batch_size 128 \
     --num_workers 8 \
+    --seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256" \
     --num_epochs 20 \
     --sparse_lr 0.05 \
     --dropout_rate 0.01 \
     --patience 15 \
     --reinit_sparse_after_epoch 0 \
     --reinit_cardinality_threshold 0 \
+    --amp \
+    --amp_dtype bfloat16 \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----

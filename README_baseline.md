@@ -125,7 +125,7 @@ for epoch in range(num_epochs):
 | `--num_hyformer_blocks` | 2 | HyFormer 层数 |
 | `--num_heads` | 4 | 注意力头数 |
 | `--seq_encoder_type` | `transformer` | 序列编码器类型 |
-| `--batch_size` | 256 | 批量大小 |
+| `--batch_size` | run.sh 当前为 128 | 批量大小；云平台 19GB 卡上默认 256 可能 OOM |
 | `--lr` | 1e-4 | 稠密参数学习率 |
 | `--sparse_lr` | 0.05 | 稀疏 Embedding 学习率 |
 | `--loss_type` | `bce` | BCE / Focal Loss |
@@ -134,7 +134,7 @@ for epoch in range(num_epochs):
 | `--reinit_sparse_after_epoch` | run.sh 当前为 0 | 从第 N 轮开始每轮结束后重置符合条件的 Embedding |
 | `--reinit_cardinality_threshold` | run.sh 当前为 0 | 仅 vocab_size > 此值的 Embedding 被重置；0 表示全量重置正基数 Embedding |
 | `--emb_skip_threshold` | 1000000 | 超过此 vocab_size 的特征不建 Embedding（省显存） |
-| `--amp` | 默认关闭 | 可选 CUDA 混合精度训练/评估 |
+| `--amp` | run.sh 当前开启 | CUDA 混合精度训练/评估，当前使用 bf16 降显存 |
 | `--torch_compile` | 默认关闭 | 可选 `torch.compile(model.forward)` 加速 |
 
 ### ⚠️ 跨文件参数一致性（极易踩坑）
@@ -511,10 +511,14 @@ item_dense token = 0 或 1（取决于 schema）
 ```bash
 --num_epochs 20
 --patience 15
+--batch_size 128
+--seq_max_lens seq_a:128,seq_b:128,seq_c:256,seq_d:256
 --sparse_lr 0.05
 --dropout_rate 0.01
 --reinit_sparse_after_epoch 0
 --reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
 ```
 
 观察重点：
@@ -523,6 +527,13 @@ item_dense token = 0 或 1（取决于 schema）
 - reinit 日志是否为 `vocab>0`，而不是 `vocab>100000`。
 - epoch2/3 是否出现良性回升，任意后续 epoch 是否超过 epoch1。
 - LogLoss、prob_std、logit_std 是否比禁用 reinit 更稳定。
+
+如果第一步 forward 就 OOM，优先级如下：
+
+1. 确认日志里 `AMP config: enabled=True, dtype=bfloat16`。
+2. 将 `batch_size` 从 128 降到 64。
+3. 再把 `seq_max_lens` 降到 `seq_a:64,seq_b:64,seq_c:128,seq_d:128`。
+4. 最后再考虑降低 `d_model` 或 `num_hyformer_blocks`，因为这会改变模型结构和可比性。
 
 **卡 2：单 epoch 官方反馈调参**
 
