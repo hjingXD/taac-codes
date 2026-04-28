@@ -8,6 +8,7 @@ import os
 import glob
 import shutil
 import logging
+from contextlib import nullcontext
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -58,6 +59,8 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        amp: bool = False,
+        amp_dtype: str = 'bfloat16',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -107,10 +110,29 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.amp_enabled: bool = bool(
+            amp and str(device).startswith('cuda') and torch.cuda.is_available()
+        )
+        self.amp_dtype: torch.dtype = (
+            torch.float16 if amp_dtype == 'float16' else torch.bfloat16
+        )
+        self.grad_scaler = torch.cuda.amp.GradScaler(
+            enabled=self.amp_enabled and self.amp_dtype == torch.float16
+        )
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
-                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
+                     f"reinit_cardinality_threshold={reinit_cardinality_threshold}")
+        logging.info(
+            f"AMP config: enabled={self.amp_enabled}, dtype={amp_dtype}, "
+            f"grad_scaler_enabled={self.grad_scaler.is_enabled()}"
+        )
+
+    def _amp_context(self):
+        if self.amp_enabled:
+            return torch.cuda.amp.autocast(dtype=self.amp_dtype)
+        return nullcontext()
 
     def _log_scalar_metrics(
         self,
@@ -424,33 +446,49 @@ class PCVRHyFormerRankingTrainer:
         device_batch = self._batch_to_device(batch)
         label = device_batch['label'].float()
 
-        self.dense_optimizer.zero_grad()
+        self.dense_optimizer.zero_grad(set_to_none=True)
         if self.sparse_optimizer is not None:
-            self.sparse_optimizer.zero_grad()
+            self.sparse_optimizer.zero_grad(set_to_none=True)
 
         model_input = self._make_model_input(device_batch)
-        logits = self.model(model_input)  # (B, 1)
-        logits = logits.squeeze(-1)  # (B,)
-        probs = torch.sigmoid(logits.detach())
+        with self._amp_context():
+            logits = self.model(model_input)  # (B, 1)
+            logits = logits.squeeze(-1)  # (B,)
 
-        if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            if self.loss_type == 'focal':
+                loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            else:
+                loss = F.binary_cross_entropy_with_logits(logits, label)
+
+        logits_for_metrics = logits.detach().float()
+        probs = torch.sigmoid(logits_for_metrics)
+
+        if self.grad_scaler.is_enabled():
+            self.grad_scaler.scale(loss).backward()
+            self.grad_scaler.unscale_(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.grad_scaler.unscale_(self.sparse_optimizer)
         else:
-            loss = F.binary_cross_entropy_with_logits(logits, label)
-        loss.backward()
+            loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
 
-        self.dense_optimizer.step()
-        if self.sparse_optimizer is not None:
-            self.sparse_optimizer.step()
+        if self.grad_scaler.is_enabled():
+            self.grad_scaler.step(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.grad_scaler.step(self.sparse_optimizer)
+            self.grad_scaler.update()
+        else:
+            self.dense_optimizer.step()
+            if self.sparse_optimizer is not None:
+                self.sparse_optimizer.step()
 
         metrics = {
             'loss': float(loss.item()),
             'label_mean': float(label.detach().mean().item()),
             'prob_mean': float(probs.mean().item()),
             'prob_std': float(probs.std(unbiased=False).item()),
-            'logit_mean': float(logits.detach().mean().item()),
-            'logit_std': float(logits.detach().std(unbiased=False).item()),
+            'logit_mean': float(logits_for_metrics.mean().item()),
+            'logit_std': float(logits_for_metrics.std(unbiased=False).item()),
             'grad_norm': float(grad_norm.item()),
             'dense_lr': float(self.dense_optimizer.param_groups[0]['lr']),
         }
@@ -544,7 +582,8 @@ class PCVRHyFormerRankingTrainer:
         label = device_batch['label']
 
         model_input = self._make_model_input(device_batch)
-        logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
+        with self._amp_context():
+            logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
         logits = logits.squeeze(-1)  # (B,)
 
-        return logits, label
+        return logits.float(), label

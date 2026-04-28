@@ -67,6 +67,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--device', type=str,
                         default='cuda' if torch.cuda.is_available() else 'cpu',
                         help='Training device, e.g. cuda or cpu')
+    parser.add_argument('--amp', action='store_true', default=False,
+                        help='Enable CUDA automatic mixed precision for training/eval')
+    parser.add_argument('--amp_dtype', type=str, default='bfloat16',
+                        choices=['bfloat16', 'float16'],
+                        help='AMP dtype when --amp is enabled')
+    parser.add_argument('--torch_compile', action='store_true', default=False,
+                        help='Compile model.forward with torch.compile when available')
+    parser.add_argument('--compile_mode', type=str, default='default',
+                        choices=['default', 'reduce-overhead', 'max-autotune'],
+                        help='torch.compile mode when --torch_compile is enabled')
 
     # Data pipeline.
     parser.add_argument('--num_workers', type=int, default=16,
@@ -158,7 +168,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--reinit_cardinality_threshold', type=int, default=100000,
                         help='Cardinality threshold used by the re-init strategy: '
                              'Embeddings whose vocab_size exceeds this value are reset '
-                             'at each epoch end (0 = never reset any Embedding)')
+                             'at each epoch end (0 = reset every Embedding with '
+                             'vocab_size > 0; use a very large threshold or set '
+                             '--reinit_sparse_after_epoch beyond --num_epochs to disable)')
 
     # Embedding construction control.
     parser.add_argument('--emb_skip_threshold', type=int, default=1000000,
@@ -213,6 +225,12 @@ def main() -> None:
     set_seed(args.seed)
     create_logger(os.path.join(args.log_dir, 'train.log'))
     logging.info(f"Args: {vars(args)}")
+    logging.info(
+        "Effective sparse reinit config: "
+        f"reinit_sparse_after_epoch={args.reinit_sparse_after_epoch}, "
+        f"reinit_cardinality_threshold={args.reinit_cardinality_threshold}, "
+        f"num_epochs={args.num_epochs}, patience={args.patience}"
+    )
 
     # ---- Data loading ----
     if args.schema_path:
@@ -297,6 +315,15 @@ def main() -> None:
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
+    if args.torch_compile:
+        if hasattr(torch, 'compile'):
+            try:
+                model.forward = torch.compile(model.forward, mode=args.compile_mode)
+                logging.info(f"torch.compile enabled for model.forward, mode={args.compile_mode}")
+            except Exception as exc:
+                logging.warning(f"torch.compile failed; continuing without compile: {exc}")
+        else:
+            logging.warning("torch.compile requested but this PyTorch version does not provide torch.compile")
 
     # Log model sizing info.
     num_sequences = len(pcvr_dataset.seq_domains)
@@ -343,6 +370,8 @@ def main() -> None:
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        amp=args.amp,
+        amp_dtype=args.amp_dtype,
     )
 
     trainer.train()
