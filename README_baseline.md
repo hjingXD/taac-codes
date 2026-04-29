@@ -678,15 +678,15 @@ python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.p
 
 ### 11.9 今晚两卡实验执行卡片（2026-04-29）
 
-当前目标是提分，不再复刻 `reinit_after=2, threshold=100000`。今晚优先验证两个高信息变量：被 skip 的高基数序列 ID、以及语义化 NS token。
+当前目标是提分，不再复刻 `reinit_after=2, threshold=100000`。今晚优先验证两个高信息变量：放宽 `emb_skip_threshold` 恢复一部分高基数序列 ID、以及语义化 NS token。
 
-**卡 1：恢复高基数序列 Embedding**
+**卡 1：适度放宽高基数序列 Embedding**
 
-目的：验证官方/原版 `emb_skip_threshold=0` 是否保留了关键序列 ID 信号。当前 `1000000` 会跳过 `seq_b` 1 个、`seq_c` 3 个高基数字段；最佳实验显存约 8GB，因此有空间试回原版。
+`emb_skip_threshold=0` 已验证不可行：它表示“不跳过任何 embedding”，会把 sparse params 从约 `2.37e8` 膨胀到约 `1.03e10`，Adagrad 初始化同尺寸 `sum` state 时直接 OOM。因此不能再用 0。卡 1 改为适度放宽阈值，目标是恢复一部分被 `1000000` 跳过的高基数序列 ID，而不是全量恢复所有超大 vocab。
 
 ```bash
 --seq_encoder_type swiglu
---emb_skip_threshold 0
+--emb_skip_threshold 5000000
 --ns_tokenizer_type rankmixer
 --user_ns_tokens 5
 --item_ns_tokens 2
@@ -705,7 +705,13 @@ python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.p
 --amp_dtype bfloat16
 ```
 
-如果第一步 forward OOM，优先只把 `--batch_size 128` 改成 `--batch_size 64`，其他不动。
+如果仍在 optimizer 初始化阶段 OOM，说明 500 万阈值仍过高，改为：
+
+```bash
+--emb_skip_threshold 2000000
+```
+
+如果进入 forward/backward 后 OOM，再优先只把 `--batch_size 128` 改成 `--batch_size 64`，其他不动。
 
 **卡 2：语义 NS token 分组**
 

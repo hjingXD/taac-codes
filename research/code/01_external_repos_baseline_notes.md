@@ -562,7 +562,38 @@ GPU 利用率较高，约 100%~150%，但有明显波峰和波谷
    - 之前 `dropout=0.1 + sparse_lr=0.01` 明显削弱有效信号。
    - 现在 full reinit 已经是强正则，`dropout=0.01` 表现更好；`0.03` 可以试，但不再是最高优先级。
 
-6. `emb_skip_threshold=0`：
+6. `emb_skip_threshold`：
    - 官方/原版默认 `0` 表示不跳过任何 embedding。
    - 当前 `1000000` 会跳过 seq_b 1 个、seq_c 3 个高基数字段，这可能省显存，也可能丢掉关键 ID 信号。
-   - 因为最佳实验显存只约 8GB，`emb_skip_threshold=0` 应该重新进入高优先级实验。
+   - 但 `emb_skip_threshold=0` 已验证不可行：总参数约 `10,341,768,961`，sparse params 约 `10,339,307,392`，在 Adagrad 初始化同尺寸 `sum` state 时 OOM。
+   - 后续不能再直接试 0，应改为阈值搜索，例如 `2000000 / 5000000 / 10000000`，逐步恢复部分高基数字段。
+
+### `emb_skip_threshold=0` 失败结论
+
+日志定位：
+
+```text
+torch.optim.Adagrad.__init__
+state["sum"] = torch.full_like(...)
+torch.OutOfMemoryError: CUDA out of memory
+```
+
+这不是 forward/backward OOM，而是 optimizer 初始化 OOM。原因是 Adagrad 会为每个 sparse parameter 维护同尺寸累计平方梯度 `sum`。
+
+参数量对比：
+
+```text
+emb_skip_threshold=1000000:
+Total parameters: 239,897,345
+Sparse params: 237,435,776
+
+emb_skip_threshold=0:
+Total parameters: 10,341,768,961
+Sparse params: 10,339,307,392
+```
+
+结论：
+
+- `0` 在当前代码语义中是“不启用 skip”，不是“跳过所有特征”。
+- 全量恢复高基数 embedding 参数量约放大 43 倍，且 Adagrad state 再额外翻倍，当前平台不可行。
+- 下一轮应试 `emb_skip_threshold=5000000`；若 optimizer 初始化仍 OOM，退到 `2000000`。
