@@ -337,6 +337,19 @@ README 中列出的优化方向：
 
 该配置官方 eval AUC 已达到 `0.804`，高于旧实验 A 的 `0.797713`。这说明 full reinit + OOM-safe 配置不是单纯降配，至少在官方 eval 上带来了正收益。
 
+补充 valid 曲线：
+
+| Epoch | Valid AUC | Valid LogLoss |
+|---|---:|---:|
+| 1 | 0.855688 | 0.228127 |
+| 2 | 0.857923 | 0.230407 |
+| 3 | 0.858478 | 0.226766 |
+| 4 | 0.860081 | 0.227152 |
+| 5 | 0.860202 | 0.224951 |
+| 7 | 0.860406 | 0.225311 |
+
+Best valid 在 epoch7，而不是 epoch1。结合官方 eval `0.804`，当前阶段应从 one-epoch 思维切换到“full reinit 下训练 6-8 epoch，提交 best checkpoint 做官方 eval”。
+
 ### Full reinit SwiGLU OOM-safe
 
 第二张卡将唯一结构变量改为：

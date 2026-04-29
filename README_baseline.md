@@ -564,6 +564,18 @@ item_dense token = 0 或 1（取决于 schema）
 | Full reinit Transformer OOM-safe | `transformer`, `batch=128`, `seq=128/128/256/256`, `bf16`, `reinit_after=0`, `threshold=0` | 待补日志 | 0.804 | 较旧 baseline eval 0.797713 有提升，说明 OOM-safe 配置和 full reinit 有正收益 |
 | Full reinit SwiGLU OOM-safe | `swiglu`, 其他同上，`patience=10` | 当前 peak `0.861175@epoch6` | 待评估 | 序列 self-attention 不是唯一有效路径；轻量序列编码器可能更稳、更省显存 |
 
+Transformer full reinit 关键 valid 曲线：
+
+```text
+epoch1 valid AUC=0.855688, LogLoss=0.228127
+epoch2 valid AUC=0.857923, LogLoss=0.230407
+epoch3 valid AUC=0.858478, LogLoss=0.226766
+epoch4 valid AUC=0.860081, LogLoss=0.227152
+epoch5 valid AUC=0.860202, LogLoss=0.224951
+epoch7 valid AUC=0.860406, LogLoss=0.225311
+official eval AUC=0.804
+```
+
 SwiGLU 实验关键日志：
 
 ```text
@@ -579,6 +591,7 @@ epoch8 valid AUC=0.859335, LogLoss=0.226809
 
 解读：
 
+- Transformer full reinit 的 best valid 出现在 epoch7，SwiGLU full reinit 当前 best 出现在 epoch6；当前阶段不应再按“只训 1 epoch”作为默认策略。
 - `swiglu + full reinit` 把最佳 valid 从 one-epoch 的 `0.8571` 推到 `0.861175`。
 - reinit 日志显示 `Re-initialized 97 high-cardinality Embeddings (vocab>0), kept 1`，说明 full reinit 参数已生效。
 - `prob_mean` 在 `0.0836~0.1012` 波动，仍需关注校准；官方 eval 比 valid 更关键。
@@ -606,8 +619,8 @@ epoch8 valid AUC=0.859335, LogLoss=0.226809
 
 第一步：最小可行验证
 
-- 不改模型结构，只做单 epoch 官方 eval 调参。
-- 优先搜索 `sparse_lr/dropout_rate/seq_max_lens/loss_type`。
+- 当前 full reinit 阶段不再默认只训 1 epoch；优先做 6-8 epoch 短训并提交 best checkpoint 官方 eval。
+- 优先搜索 `seq_encoder_type/sparse_lr/dropout_rate/seq_max_lens/loss_type`。
 - 每次只改一个主要变量，记录官方 eval、epoch1 valid、LogLoss、prob_mean。
 
 第二步：核心模块迁移
