@@ -675,3 +675,103 @@ python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.p
 ```
 
 如果有平台 `schema.json`，可加 `--schema /path/to/schema.json --ns-groups train/ns_groups.json`，脚本会输出 skipped fids 和 RankMixer token chunk 细节。
+
+### 11.9 今晚两卡实验执行卡片（2026-04-29）
+
+当前目标是提分，不再复刻 `reinit_after=2, threshold=100000`。今晚优先验证两个高信息变量：被 skip 的高基数序列 ID、以及语义化 NS token。
+
+**卡 1：恢复高基数序列 Embedding**
+
+目的：验证官方/原版 `emb_skip_threshold=0` 是否保留了关键序列 ID 信号。当前 `1000000` 会跳过 `seq_b` 1 个、`seq_c` 3 个高基数字段；最佳实验显存约 8GB，因此有空间试回原版。
+
+```bash
+--seq_encoder_type swiglu
+--emb_skip_threshold 0
+--ns_tokenizer_type rankmixer
+--user_ns_tokens 5
+--item_ns_tokens 2
+--num_queries 2
+--d_model 64
+--num_heads 4
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+如果第一步 forward OOM，优先只把 `--batch_size 128` 改成 `--batch_size 64`，其他不动。
+
+**卡 2：语义 NS token 分组**
+
+目的：验证 `train/ns_groups.json` 的 7 个 user groups + 4 个 item groups 是否优于当前 `rankmixer` 均分 chunk。为保持 `d_model=64` 合法，需要把 `num_queries` 调为 1。
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type group
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--num_queries 1
+--d_model 64
+--num_heads 4
+--emb_skip_threshold 1000000
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+该配置中 `num_ns=7 user groups + 1 user dense + 4 item groups = 12`，`T = 1*4 + 12 = 16`，`64 % 16 == 0`。
+
+**infer 对应关系**
+
+这两组实验都不需要改 `eval/infer.py` 的代码。原因是 `trainer.py` 保存 checkpoint 时会写 `train_config.json`，`eval/infer.py` 会优先从 checkpoint 目录读取真实训练配置，包括：
+
+```text
+seq_encoder_type
+ns_tokenizer_type
+ns_groups_json
+num_queries
+emb_skip_threshold
+seq_max_lens
+batch_size
+```
+
+但提交官方 eval 前必须确认 checkpoint 目录包含：
+
+```text
+model.pt
+train_config.json
+schema.json
+```
+
+对于卡 2 的 group tokenizer，还要确认 checkpoint 目录包含：
+
+```text
+ns_groups.json
+```
+
+如果缺 `train_config.json`，`eval/infer.py` 会走 `_FALLBACK_MODEL_CFG`，它只能匹配默认 rankmixer 配置，无法同时匹配这两组实验，容易 shape mismatch。
+
+**结果记录**
+
+每个实验至少记录：
+
+```text
+best epoch
+best valid AUC / LogLoss
+official eval AUC
+是否 OOM
+GPU MEM / DATA / CPU / GPU 利用率
+是否出现 train_config/schema/ns_groups sidecar
+```
