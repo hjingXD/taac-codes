@@ -516,3 +516,53 @@ seq_d length mean=1100, p50=1035, p90=2215, max=3951
 ```
 
 因此当前 `seq_max_lens=128/128/256/256` 是强截断配置，提速明显，但可能损失长序列信息。后续在 SwiGLU 稳定后，可以单独尝试恢复 `seq_d` 或 `seq_a` 长度。
+
+### 资源观察与调参含义
+
+用户补充的最好实验资源画像：
+
+```text
+GPU MEM 约 8000MB
+DATA 约 18000MB
+CPU 利用率不超过 30%
+GPU 利用率较高，约 100%~150%，但有明显波峰和波谷
+1 epoch 约 35min
+```
+
+含义：
+
+- 当前 `swiglu + batch_size=128 + seq=128/128/256/256` 并没有吃满显存，存在把 batch 或序列长度加回去的空间。
+- CPU 利用率不高，主要瓶颈不像是纯 CPU 预处理；GPU 利用率波峰波谷更像 DataLoader/IO、row-group buffer、或不同 batch 序列有效长度差异造成的供给不均。
+- 因为 `SwiGLUEncoder` 没有 self-attention 的 `O(L^2)`，序列长度翻倍的风险远小于 Transformer；下一步可以优先试恢复 `seq_d` 或全量恢复默认长度。
+- batch size 从 128 回到 256 值得试，尤其在显存只有约 8GB 占用时；但 batch 变大可能降低梯度噪声，官方 eval 未必必然提升，需要单独消融。
+
+### 当前结构问题逐项判断
+
+1. `group` tokenizer 为什么值得试：
+   - 当前 `rankmixer + ns_groups_json=""` 不使用语义分组，而是把 46 个 user int fid 按顺序拼接后均分 5 token。
+   - user 侧 `46*64/5` 不是整数个 feature embedding，token 边界会切进 fid embedding 中间。
+   - `group + ns_groups.json` 会把 user/item fid 按人工语义组聚合，token 更可解释；代价是需要把 `num_queries` 调为 1 才保持 `T=16,d_model=64`。
+
+2. `num_queries` 是否合理：
+   - 当前 `rankmixer` 下 `num_ns=8,num_queries=2,T=16`，每个序列域 2 个 query，4 个域共 8 个 query token，和 8 个 NS token 比例为 1:1。
+   - `group` 下 `num_ns=12`，若还用 `num_queries=2` 则 `T=20`，`d_model=64` 不合法；所以最小实验必须 `num_queries=1`。
+   - `num_queries=1` 会降低序列表达容量，但能验证“语义 NS token 是否重要”。若有效，再上 `d_model=80,num_queries=2,T=20`。
+
+3. `num_heads` 是否要调：
+   - 当前 `d_model=64,num_heads=4`，head_dim=16，是稳妥配置。
+   - `swiglu` 序列编码器本身不用 heads，heads 只影响 query-to-sequence cross-attention。
+   - 在没有确认 query/token 结构前，不优先调 heads；`num_heads=8` 会让 head_dim=8，未必更好。
+
+4. `num_hyformer_blocks` 是否太少：
+   - 2 blocks 已经能把 valid/eval 推高，说明不是明显欠拟合。
+   - 增到 3 会增加 cross-attention/FFN 深度，可能提升表达，也可能加重过拟合和训练时间。
+   - 建议放在 batch/seq/ns tokenizer 后面。
+
+5. `dropout=0.03` 的当前判断：
+   - 之前 `dropout=0.1 + sparse_lr=0.01` 明显削弱有效信号。
+   - 现在 full reinit 已经是强正则，`dropout=0.01` 表现更好；`0.03` 可以试，但不再是最高优先级。
+
+6. `emb_skip_threshold=0`：
+   - 官方/原版默认 `0` 表示不跳过任何 embedding。
+   - 当前 `1000000` 会跳过 seq_b 1 个、seq_c 3 个高基数字段，这可能省显存，也可能丢掉关键 ID 信号。
+   - 因为最佳实验显存只约 8GB，`emb_skip_threshold=0` 应该重新进入高优先级实验。
