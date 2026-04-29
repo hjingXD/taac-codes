@@ -640,3 +640,38 @@ epoch8 valid AUC=0.859335, LogLoss=0.226809
 1. 训练/评估 schema 或模型参数不一致：最常见表现是 shape mismatch、embedding index error、`d_model % T` 报错。
 2. reinit 语义误用：`threshold=0` 是全量重置，`999/999999999` 是禁用，不要混淆。
 3. 线上线下分布不一致：valid AUC 下降不一定代表官方 eval 下降，反之亦然；必须建立官方 eval 反馈表。
+
+### 11.8 结构分析下一步（2026-04-29）
+
+当前最强官方 eval 为 `swiglu + full reinit` 的 `0.806956`，说明方向有效，但不应只局限于 `sparse_lr/dropout`。
+
+一个关键发现：当前实验传了 `--ns_groups_json ""`，所以没有使用 `train/ns_groups.json` 的语义分组；`rankmixer` 实际上把 46 个 user int fid 按 schema 顺序拼成长向量后均分成 5 个 token。由于 `46*64/5` 不是整数个 feature embedding，user token 边界会切进某些 fid embedding 中间。item 侧 `14*64/2` 则刚好每 token 7 个 fid。
+
+下一轮高信息增益实验：
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type group
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--num_queries 1
+--d_model 64
+--num_heads 4
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--sparse_lr 0.05
+--dropout_rate 0.01
+--amp
+--amp_dtype bfloat16
+```
+
+该实验将 `T = 1*4 + 12 = 16`，仍满足 `d_model=64` 的 RankMixer full 约束。它直接检验“语义 NS token”是否优于当前 rankmixer 均分 chunk。
+
+已新增 EDA 脚本：
+
+```bash
+python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.parquet
+```
+
+如果有平台 `schema.json`，可加 `--schema /path/to/schema.json --ns-groups train/ns_groups.json`，脚本会输出 skipped fids 和 RankMixer token chunk 细节。

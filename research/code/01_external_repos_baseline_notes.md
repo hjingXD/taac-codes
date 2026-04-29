@@ -401,3 +401,118 @@ Best valid 在 epoch7，而不是 epoch1。结合官方 eval `0.804`，当前阶
 4. 重建 Adagrad，只恢复未重置参数的 state。
 
 这样 full reinit 时只保留少量 kept 参数的历史状态，避免 epoch 末尾因 optimizer state clone 造成额外显存压力。
+
+## 2026-04-29 结构分析更新：不要只调参
+
+当前最强官方结果：
+
+| 实验 | 官方 eval AUC |
+|---|---:|
+| Transformer full reinit OOM-safe | 0.80332 / 0.804 左右 |
+| SwiGLU full reinit OOM-safe | 0.806956 |
+
+这说明 `seq_encoder_type=swiglu` 方向有效，但只靠 `sparse_lr/dropout` 小调不一定足够。下一步应围绕数据/schema 暴露出的结构问题做高信息增益实验。
+
+### RankMixer NS token 当前的隐性问题
+
+当前线上实验使用：
+
+```bash
+--ns_groups_json ""
+--ns_tokenizer_type rankmixer
+--user_ns_tokens 5
+--item_ns_tokens 2
+```
+
+由于 `--ns_groups_json ""`，训练不会读取 `train/ns_groups.json`，而是把 46 个 user int 特征和 14 个 item int 特征分别当作 singleton groups。`RankMixerNSTokenizer` 的真实逻辑是：
+
+1. 按 group 顺序把每个 fid 的 embedding 均值向量拼成长向量。
+2. 将长向量平均切成 `user_ns_tokens` / `item_ns_tokens` 个 chunk。
+3. 每个 chunk 线性投影到一个 NS token。
+
+用 sample parquet 的 fid 顺序估算：
+
+```text
+user: 46 fids, 5 tokens, emb_dim=64
+total_emb_dim=2944, chunk_dim=589, pad=1
+WARNING: 589 % 64 != 0，token 边界会切进 feature embedding 中间
+
+item: 14 fids, 2 tokens, emb_dim=64
+total_emb_dim=896, chunk_dim=448
+448 % 64 == 0，刚好每个 token 7 个 item fids
+```
+
+这意味着当前 user NS token 并不完全对应“若干完整特征的组合”，而会出现 fid 53/63/91/100 等 embedding 被跨 token 切开。它可能仍然有效，但不够语义干净。
+
+### 推荐结构实验
+
+优先实验：
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type group
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--num_queries 1
+--d_model 64
+--num_heads 4
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--sparse_lr 0.05
+--dropout_rate 0.01
+--amp
+--amp_dtype bfloat16
+```
+
+理由：
+
+- `group` tokenizer 使用 `ns_groups.json` 的 7 个 user groups + 4 个 item groups，加 user dense token 后 `num_ns=12`。
+- 设 `num_queries=1` 时，`T = 1*4 + 12 = 16`，仍满足 `d_model=64` 的 RankMixer full 约束。
+- 这能直接检验“语义 NS token 是否优于 rankmixer 均分 chunk”，比复刻 `reinit_after=2` 信息增益更高。
+
+备选实验：
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type group
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--num_queries 2
+--d_model 80
+--num_heads 4
+```
+
+此时 `T = 2*4 + 12 = 20`，`80 % 20 == 0`。它同时增加 query 容量和 hidden 维度，但变量更多，建议放在 group+num_queries=1 之后。
+
+### EDA 脚本
+
+新增只读脚本：
+
+```bash
+python research/code/inspect_pcvr_structure.py \
+  --parquet sample_data/demo_1000.parquet
+```
+
+如果有平台 `schema.json`，可进一步分析 skipped fids 和 RankMixer chunk：
+
+```bash
+python research/code/inspect_pcvr_structure.py \
+  --parquet /path/to/train_data \
+  --schema /path/to/schema.json \
+  --ns-groups train/ns_groups.json \
+  --emb-skip-threshold 1000000 \
+  --user-ns-tokens 5 \
+  --item-ns-tokens 2
+```
+
+sample data 观察：
+
+```text
+label_type_counts={1: 876, 2: 124}
+seq_a length mean=701, p50=577, p90=1562, max=1888
+seq_b length mean=571, p50=405, p90=1393, max=1952
+seq_c length mean=449, p50=322, p90=887, max=3894
+seq_d length mean=1100, p50=1035, p90=2215, max=3951
+```
+
+因此当前 `seq_max_lens=128/128/256/256` 是强截断配置，提速明显，但可能损失长序列信息。后续在 SwiGLU 稳定后，可以单独尝试恢复 `seq_d` 或 `seq_a` 长度。
