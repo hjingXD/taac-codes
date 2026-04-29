@@ -319,3 +319,72 @@ README 中列出的优化方向：
 ```bash
 --reinit_sparse_after_epoch 999 --reinit_cardinality_threshold 999999999 --sparse_lr 0.05 --dropout_rate 0.01 --patience 5
 ```
+
+## 2026-04-29 实验进展更新
+
+### Full reinit Transformer OOM-safe
+
+为解决云平台第一步 forward OOM，将配置调整为：
+
+```bash
+--batch_size 128
+--seq_max_lens seq_a:128,seq_b:128,seq_c:256,seq_d:256
+--amp
+--amp_dtype bfloat16
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+```
+
+该配置官方 eval AUC 已达到 `0.804`，高于旧实验 A 的 `0.797713`。这说明 full reinit + OOM-safe 配置不是单纯降配，至少在官方 eval 上带来了正收益。
+
+### Full reinit SwiGLU OOM-safe
+
+第二张卡将唯一结构变量改为：
+
+```bash
+--seq_encoder_type swiglu
+```
+
+其他关键配置保持：
+
+```bash
+--batch_size 128
+--seq_max_lens seq_a:128,seq_b:128,seq_c:256,seq_d:256
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--sparse_lr 0.05
+--dropout_rate 0.01
+--amp
+--amp_dtype bfloat16
+```
+
+当前日志显示：
+
+| Epoch | Valid AUC | Valid LogLoss |
+|---|---:|---:|
+| 1 | 0.856409 | 0.228545 |
+| 2 | 0.858486 | 0.228177 |
+| 3 | 0.859721 | 0.225764 |
+| 4 | 0.860341 | 0.225996 |
+| 5 | 0.859695 | 0.225844 |
+| 6 | 0.861175 | 0.225692 |
+| 7 | 0.860802 | 0.227167 |
+| 8 | 0.859335 | 0.226809 |
+
+关键判断：
+
+- `swiglu + full reinit` 已经超过历史 one-epoch valid 最优 `0.8571`，说明 one-epoch 现象在该配置下被明显缓解。
+- full reinit 日志为 `Re-initialized 97 high-cardinality Embeddings (vocab>0), kept 1`，参数确实生效。
+- 该实验的官方 eval 是当前最重要下一步；如果 eval 高于 `0.804`，后续应围绕轻量序列编码器继续调参。
+- 不建议再复刻 `reinit_after=2, threshold=100000` 作为主实验，因为旧实验已经证明其信息增益有限；除非要在同一 OOM-safe 配置下做严格对照。
+
+### Adagrad reinit 内存实现建议
+
+同事版本通过 clone 全部 optimizer state 再重建 optimizer，能避免部分引用问题，但在 full reinit 下会临时保留大量即将丢弃的 Adagrad 累积张量。更省显存的实现是：
+
+1. 先执行 reinit，得到 `reinit_ptrs`。
+2. 只保存 `ptr not in reinit_ptrs` 的旧 optimizer state。
+3. 删除旧 optimizer 并 `torch.cuda.empty_cache()`。
+4. 重建 Adagrad，只恢复未重置参数的 state。
+
+这样 full reinit 时只保留少量 kept 参数的历史状态，避免 epoch 末尾因 optimizer state clone 造成额外显存压力。

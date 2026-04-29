@@ -393,15 +393,24 @@ class PCVRHyFormerRankingTrainer:
             # for Click-Through Rate Prediction",
             # https://arxiv.org/pdf/2305.19531
             if epoch >= self.reinit_sparse_after_epoch and self.sparse_optimizer is not None:
-                # Snapshot Adagrad state per parameter via data_ptr, so state
-                # of low-cardinality embeddings can be preserved across rebuild.
-                old_state: Dict[int, Any] = {}
-                for group in self.sparse_optimizer.param_groups:
-                    for p in group['params']:
-                        if p in self.sparse_optimizer.state:
-                            old_state[p.data_ptr()] = self.sparse_optimizer.state[p]
+                old_sparse_optimizer = self.sparse_optimizer
+                reinit_ptrs = self.model.reinit_high_cardinality_params(
+                    self.reinit_cardinality_threshold)
 
-                reinit_ptrs = self.model.reinit_high_cardinality_params(self.reinit_cardinality_threshold)
+                # Preserve only states for params that survived reinit. In the
+                # full-reinit setting this avoids holding the discarded Adagrad
+                # accumulators for almost all embedding tables.
+                old_state: Dict[int, Any] = {}
+                for group in old_sparse_optimizer.param_groups:
+                    for p in group['params']:
+                        ptr = p.data_ptr()
+                        if ptr not in reinit_ptrs and p in old_sparse_optimizer.state:
+                            old_state[ptr] = old_sparse_optimizer.state[p]
+
+                self.sparse_optimizer = None
+                del old_sparse_optimizer
+                torch.cuda.empty_cache()
+
                 sparse_params = self.model.get_sparse_params()
                 self.sparse_optimizer = torch.optim.Adagrad(
                     sparse_params, lr=self.sparse_lr, weight_decay=self.sparse_weight_decay
@@ -416,6 +425,8 @@ class PCVRHyFormerRankingTrainer:
                              f"old_state candidates={len(old_state)}, "
                              f"reinit params={len(reinit_ptrs)}, "
                              f"restored optimizer state for {restored} low-cardinality params")
+                del old_state
+                torch.cuda.empty_cache()
 
     def _make_model_input(self, device_batch: Dict[str, Any]) -> ModelInput:
         """Construct a ``ModelInput`` NamedTuple from a device_batch dict."""

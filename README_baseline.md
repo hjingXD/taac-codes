@@ -535,26 +535,56 @@ item_dense token = 0 或 1（取决于 schema）
 3. 再把 `seq_max_lens` 降到 `seq_a:64,seq_b:64,seq_c:128,seq_d:128`。
 4. 最后再考虑降低 `d_model` 或 `num_hyformer_blocks`，因为这会改变模型结构和可比性。
 
-**卡 2：单 epoch 官方反馈调参**
+**卡 2：SwiGLU 序列编码器结构消融**
 
-因为测试集和 valid 关系弱，第二张卡建议做低成本单 epoch 提交，优先拿官方反馈，而不是再长跑一个不确定机制：
+2026-04-29 已将第二张卡用于验证 `seq_encoder_type=swiglu`。该实验保留 full reinit、短序列和 bf16 AMP，只把序列编码器从 Transformer 换成 SwiGLU：
 
 ```bash
---num_epochs 1
---patience 1
---reinit_sparse_after_epoch 999
---reinit_cardinality_threshold 999999999
+--num_epochs 20
+--patience 10
+--batch_size 128
+--seq_max_lens seq_a:128,seq_b:128,seq_c:256,seq_d:256
+--seq_encoder_type swiglu
 --sparse_lr 0.05
---dropout_rate 0.03
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
 --amp
 --amp_dtype bfloat16
 ```
 
-这里禁用 reinit 是因为只跑 1 epoch，根本不会从第二轮续训；它不会解决 one-epoch 效应，也不会验证长跑能力。它的目的只是快速得到“温和 dropout 单轮模型”的官方 eval。
+当前已观测到 epoch6 valid AUC 达到 `0.861175`，超过此前 `0.8571` 左右的 one-epoch 最优点；one-epoch 现象在该配置下暂时消失。下一步优先等待该实验的 best checkpoint 官方 eval，而不是再复刻 `reinit_after=2, threshold=100000`。
 
 `--torch_compile` 建议作为后续速度消融再开。原因是 compile 首轮有编译开销，云平台环境未知时可能失败或收益不稳定；`--amp --amp_dtype bfloat16` 更适合作为第一优先级速度开关。
 
-### 11.6 项目亮点、局限与迁移路线图
+### 11.6 当前实验进展（2026-04-29）
+
+| 实验 | 关键配置 | valid 结果 | 官方 eval | 结论 |
+|---|---|---:|---:|---|
+| Full reinit Transformer OOM-safe | `transformer`, `batch=128`, `seq=128/128/256/256`, `bf16`, `reinit_after=0`, `threshold=0` | 待补日志 | 0.804 | 较旧 baseline eval 0.797713 有提升，说明 OOM-safe 配置和 full reinit 有正收益 |
+| Full reinit SwiGLU OOM-safe | `swiglu`, 其他同上，`patience=10` | 当前 peak `0.861175@epoch6` | 待评估 | 序列 self-attention 不是唯一有效路径；轻量序列编码器可能更稳、更省显存 |
+
+SwiGLU 实验关键日志：
+
+```text
+epoch1 valid AUC=0.856409, LogLoss=0.228545
+epoch2 valid AUC=0.858486, LogLoss=0.228177
+epoch3 valid AUC=0.859721, LogLoss=0.225764
+epoch4 valid AUC=0.860341, LogLoss=0.225996
+epoch5 valid AUC=0.859695, LogLoss=0.225844
+epoch6 valid AUC=0.861175, LogLoss=0.225692
+epoch7 valid AUC=0.860802, LogLoss=0.227167
+epoch8 valid AUC=0.859335, LogLoss=0.226809
+```
+
+解读：
+
+- `swiglu + full reinit` 把最佳 valid 从 one-epoch 的 `0.8571` 推到 `0.861175`。
+- reinit 日志显示 `Re-initialized 97 high-cardinality Embeddings (vocab>0), kept 1`，说明 full reinit 参数已生效。
+- `prob_mean` 在 `0.0836~0.1012` 波动，仍需关注校准；官方 eval 比 valid 更关键。
+- 卡二优先等待 early stopping 和官方 eval，不急于再开新的结构实验。
+
+### 11.7 项目亮点、局限与迁移路线图
 
 **亮点**
 
