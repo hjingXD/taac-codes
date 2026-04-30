@@ -597,3 +597,79 @@ Sparse params: 10,339,307,392
 - `0` 在当前代码语义中是“不启用 skip”，不是“跳过所有特征”。
 - 全量恢复高基数 embedding 参数量约放大 43 倍，且 Adagrad state 再额外翻倍，当前平台不可行。
 - 下一轮应试 `emb_skip_threshold=5000000`；若 optimizer 初始化仍 OOM，退到 `2000000`。
+
+### 2026-04-30 两组结构实验结果
+
+| 实验 | 关键配置 | 参数量 | Best valid | 官方 eval AUC | 判断 |
+|---|---|---:|---:|---:|---|
+| RankMixer + threshold 5M | `swiglu, rankmixer, num_queries=2, emb_skip_threshold=5000000` | 305.9M | 0.861063@epoch6 | 0.809921 | 当前最佳；恢复部分高基数序列 ID 对官方 eval 有收益 |
+| Group NS | `swiglu, group, num_queries=1, emb_skip_threshold=1000000` | 239.5M | 0.861189@epoch7 | 0.805905 | valid 高但官方 eval 低；不作为当前主线 |
+
+RankMixer + 5M 的 skipped 情况：
+
+```text
+emb_skip_threshold=5000000:
+seq_b skipped 1/13 features
+seq_c skipped 2/11 features
+```
+
+对比 1M 时 `seq_c skipped 3/11`，5M 至少恢复了一个 seq_c 高基数字段。官方 eval 从 `0.806956` 提到 `0.809921`，说明被恢复的高基数字段含有测试集有效信号。
+
+Group NS 实验解读：
+
+- 它验证的是 `ns_groups.json` 语义分组，但为了满足 `d_model=64` 的 `T=16` 约束，`num_queries` 从 2 降到 1。
+- 因此它同时改变了 NS token 语义和序列 query 容量。
+- valid AUC 最高但官方 eval 低，说明当前不能用 valid AUC 单独选择模型；也说明 group+query=1 暂时不适合作为冲分主线。
+- 若后续继续 group，应试 `d_model=80,num_queries=2,num_heads=4`，让 `T=2*4+12=20` 且 `80%20==0`，但变量更多，优先级低于阈值/序列长度搜索。
+
+下一步两卡建议：
+
+**卡 1：阈值继续放宽**
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type rankmixer
+--user_ns_tokens 5
+--item_ns_tokens 2
+--num_queries 2
+--d_model 64
+--num_heads 4
+--emb_skip_threshold 10000000
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+如果 optimizer 初始化 OOM，退到 `--emb_skip_threshold 7000000` 或 `5000000`。
+
+**卡 2：恢复长序列**
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type rankmixer
+--user_ns_tokens 5
+--item_ns_tokens 2
+--num_queries 2
+--d_model 64
+--num_heads 4
+--emb_skip_threshold 5000000
+--batch_size 128
+--seq_max_lens "seq_a:256,seq_b:256,seq_c:512,seq_d:512"
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+若 forward/backward OOM，优先降 `batch_size=64`，不要改结构。
