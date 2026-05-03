@@ -220,12 +220,14 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
+        self._buf_seq_td = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.float32)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -630,6 +632,8 @@ class PCVRParquetDataset(IterableDataset):
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
             time_bucket[:] = 0
+            time_delta = self._buf_seq_td[domain][:B]
+            time_delta[:] = 0.0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -647,6 +651,11 @@ class PCVRParquetDataset(IterableDataset):
 
                 ts_expanded = timestamps.reshape(-1, 1)
                 time_diff = np.maximum(ts_expanded - ts_padded, 0)
+                max_delta = int(BUCKET_BOUNDARIES[-1])
+                clipped_diff = np.minimum(time_diff, max_delta)
+                log_delta = np.log1p(clipped_diff) / np.log1p(max_delta)
+                log_delta[ts_padded == 0] = 0.0
+                time_delta[:] = log_delta.astype(np.float32)
                 # np.searchsorted returns values in [0, len(BUCKET_BOUNDARIES)].
                 # After +1 the nominal range is [1, len(BUCKET_BOUNDARIES)+1];
                 # the upper bound only appears when time_diff exceeds the
@@ -665,6 +674,7 @@ class PCVRParquetDataset(IterableDataset):
                 time_bucket[:] = buckets
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+            result[f'{domain}_time_delta'] = torch.from_numpy(time_delta.copy())
 
         return result
 

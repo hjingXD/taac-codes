@@ -47,3 +47,14 @@ ckpt/
 
 # Demo data (可选：如果团队不需要本地调试数据)
 sample_data/demo_*.parquet
+
+# Colleague walkthrough notebooks / exports kept local only
+all_NOTEBOOK.py
+dataset_full_walkthrough.ipynb
+model_full_walkthrough.ipynb
+
+# Local platform experiment logs
+7embeddingskip.txt
+seq_log.txt
+validation.txt
+yuyihun.txt

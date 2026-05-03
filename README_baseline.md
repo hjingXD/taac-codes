@@ -553,16 +553,18 @@ item_dense token = 0 或 1（取决于 schema）
 --amp_dtype bfloat16
 ```
 
-当前已观测到 epoch6 valid AUC 达到 `0.861175`，超过此前 `0.8571` 左右的 one-epoch 最优点；one-epoch 现象在该配置下暂时消失。下一步优先等待该实验的 best checkpoint 官方 eval，而不是再复刻 `reinit_after=2, threshold=100000`。
+该实验最终官方 eval AUC 为 `0.806956`，高于 Transformer full reinit 的 `0.80332`，但低于后续 `emb_skip_threshold=5000000` 的 `0.809921`。结论是：SwiGLU 是当前更稳的序列编码器基线，但提分关键已经从“换轻量编码器”转向“恢复并利用更多序列 ID/长序列信息”。
 
-`--torch_compile` 建议作为后续速度消融再开。原因是 compile 首轮有编译开销，云平台环境未知时可能失败或收益不稳定；`--amp --amp_dtype bfloat16` 更适合作为第一优先级速度开关。
+`--torch_compile` 暂不建议用于冲分实验。已有经验是 compile 可能掉 AUC，且首轮有编译开销；`--amp --amp_dtype bfloat16` 仍是当前保留的速度/显存开关。
 
-### 11.6 当前实验进展（2026-04-29）
+### 11.6 当前实验进展（2026-04-30）
 
 | 实验 | 关键配置 | valid 结果 | 官方 eval | 结论 |
 |---|---|---:|---:|---|
-| Full reinit Transformer OOM-safe | `transformer`, `batch=128`, `seq=128/128/256/256`, `bf16`, `reinit_after=0`, `threshold=0` | 待补日志 | 0.804 | 较旧 baseline eval 0.797713 有提升，说明 OOM-safe 配置和 full reinit 有正收益 |
-| Full reinit SwiGLU OOM-safe | `swiglu`, 其他同上，`patience=10` | 当前 peak `0.861175@epoch6` | 待评估 | 序列 self-attention 不是唯一有效路径；轻量序列编码器可能更稳、更省显存 |
+| Full reinit Transformer OOM-safe | `transformer`, `batch=128`, `seq=128/128/256/256`, `bf16`, `reinit_after=0`, `threshold=0` | `0.860406@epoch7` | 0.80332 | 较旧 baseline eval 0.797713 有提升，但低于 SwiGLU |
+| Full reinit SwiGLU OOM-safe | `swiglu`, 其他同上，`patience=10` | `0.861175@epoch6` | 0.806956 | 轻量序列编码器更稳、更省显存 |
+| RankMixer + threshold 5M | `swiglu`, `emb_skip_threshold=5000000`, short seq | `0.861063@epoch6` | 0.809921 | 当前最佳，说明被 1M 跳过的高基数字段含有官方 test 有效信号 |
+| Group NS | `group`, `num_queries=1`, `threshold=1M` | `0.861189@epoch7` | 0.805905 | valid 高但 eval 低，且 query 容量下降，不作为主线 |
 
 Transformer full reinit 关键 valid 曲线：
 
@@ -573,7 +575,7 @@ epoch3 valid AUC=0.858478, LogLoss=0.226766
 epoch4 valid AUC=0.860081, LogLoss=0.227152
 epoch5 valid AUC=0.860202, LogLoss=0.224951
 epoch7 valid AUC=0.860406, LogLoss=0.225311
-official eval AUC=0.804
+official eval AUC=0.80332
 ```
 
 SwiGLU 实验关键日志：
@@ -595,7 +597,7 @@ epoch8 valid AUC=0.859335, LogLoss=0.226809
 - `swiglu + full reinit` 把最佳 valid 从 one-epoch 的 `0.8571` 推到 `0.861175`。
 - reinit 日志显示 `Re-initialized 97 high-cardinality Embeddings (vocab>0), kept 1`，说明 full reinit 参数已生效。
 - `prob_mean` 在 `0.0836~0.1012` 波动，仍需关注校准；官方 eval 比 valid 更关键。
-- 卡二优先等待 early stopping 和官方 eval，不急于再开新的结构实验。
+- `emb_skip_threshold=5000000` 在官方 eval 上继续提升到 `0.809921`，因此当前主线是阈值、长序列和 LongerEncoder，而不是回头复刻 `reinit_after=2`。
 
 ### 11.7 项目亮点、局限与迁移路线图
 
@@ -676,25 +678,45 @@ python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.p
 
 如果有平台 `schema.json`，可加 `--schema /path/to/schema.json --ns-groups train/ns_groups.json`，脚本会输出 skipped fids 和 RankMixer token chunk 细节。
 
-### 11.9 今晚两卡实验执行卡片（2026-04-29）
+### 11.9 Notebook 走读带来的结构结论（2026-04-30）
 
-当前目标是提分，不再复刻 `reinit_after=2, threshold=100000`。今晚优先验证两个高信息变量：放宽 `emb_skip_threshold` 恢复一部分高基数序列 ID、以及语义化 NS token。
+同事提供的 `dataset_full_walkthrough.ipynb` / `model_full_walkthrough.ipynb` 对当前调参优先级有三点影响：
 
-**卡 1：适度放宽高基数序列 Embedding**
+1. 数据侧确认 train/valid 是按 Row Group 切分，训练集只做 `buffer_batches` 窗口内 shuffle，不是全量随机；valid AUC 和官方 test 的相关性弱，不能只按 valid 排名选模型。
+2. 时间特征已经进入模型：每个序列域会生成 `{domain}_time_bucket`，模型侧用 `nn.Embedding(NUM_TIME_BUCKETS, d_model, padding_idx=0)` 加到序列 token 上。时间特征工程可以做，但应在阈值/序列容量稳定后再改 bucket 边界。
+3. 模型侧最值得迁移的不是单纯加深层数，而是 `LongerEncoder`：当 `L > seq_top_k` 时，用最近 top-k token 作为 Q，对完整序列做 cross-attention 压缩；后续 block 再在 top-k 上 self-attention。这正好对应 sample data 中 seq_a/seq_b/seq_c/seq_d 普遍远长于当前截断上限的问题。
 
-`emb_skip_threshold=0` 已验证不可行：它表示“不跳过任何 embedding”，会把 sparse params 从约 `2.37e8` 膨胀到约 `1.03e10`，Adagrad 初始化同尺寸 `sum` state 时直接 OOM。因此不能再用 0。卡 1 改为适度放宽阈值，目标是恢复一部分被 `1000000` 跳过的高基数序列 ID，而不是全量恢复所有超大 vocab。
+对 `group` 实验的解释也要修正：它不是纯 NS 分组实验，因为为了满足 `d_model=64` 的 `d_model % T == 0` 约束，`num_queries` 从 2 降到了 1，序列 query 容量也被削弱。若后续重试 group，应使用 `d_model=80,num_queries=2,num_heads=4`，此时 `T=2*4+12=20` 且 `80 % 20 == 0`。
+
+### 11.10 当前实验结论与下一轮两卡（2026-04-30）
+
+已知官方 eval：
+
+| 实验 | 关键配置 | 官方 eval AUC | 结论 |
+|---|---|---:|---|
+| Full reinit Transformer | `transformer, threshold=1M, short seq` | 0.80332 | full reinit 修复 one-epoch，但 transformer 不是当前最优 |
+| Full reinit SwiGLU | `swiglu, threshold=1M, short seq` | 0.806956 | SwiGLU 更稳、更省显存 |
+| RankMixer + threshold 5M | `swiglu, rankmixer, threshold=5M` | 0.809921 | 当前最佳；恢复部分高基数序列 ID 有收益 |
+| Group NS | `swiglu, group, num_queries=1, threshold=1M` | 0.805905 | valid 高但官方低，且 query 容量下降，不作为主线 |
+
+`emb_skip_threshold=0` 不可再试：它会把 sparse params 放大到约 `1.03e10`，Adagrad 初始化同尺寸 `sum` state 时 OOM。如果 `7M` 或更高阈值在平台上已经 optimizer OOM，则 `5M` 暂时就是可行上界，下一轮不要继续硬追阈值。
+
+**卡 1：5M 阈值 + 恢复长序列**
+
+目的：验证当前最佳 `5M` 高基数字段恢复收益，是否还能和更长行为序列叠加。SwiGLU 是 O(L) 编码器，序列翻倍的风险低于 Transformer。
 
 ```bash
 --seq_encoder_type swiglu
---emb_skip_threshold 5000000
 --ns_tokenizer_type rankmixer
+--ns_groups_json ""
 --user_ns_tokens 5
 --item_ns_tokens 2
 --num_queries 2
 --d_model 64
 --num_heads 4
+--emb_skip_threshold 5000000
 --batch_size 128
---seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--seq_max_lens "seq_a:256,seq_b:256,seq_c:512,seq_d:512"
 --num_epochs 8
 --patience 4
 --sparse_lr 0.05
@@ -705,28 +727,26 @@ python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.p
 --amp_dtype bfloat16
 ```
 
-如果仍在 optimizer 初始化阶段 OOM，说明 500 万阈值仍过高，改为：
+如果 forward/backward OOM，优先只降 `--batch_size 64`，不要同时改结构。
+
+**卡 2：LongerEncoder + 5M 阈值**
+
+目的：验证 notebook 中的 `LongerEncoder` 是否比纯 SwiGLU 更会利用长序列。它不是简单变慢版 Transformer，而是先把长序列压缩到 `seq_top_k`，更适合当前超长行为序列。
 
 ```bash
---emb_skip_threshold 2000000
-```
-
-如果进入 forward/backward 后 OOM，再优先只把 `--batch_size 128` 改成 `--batch_size 64`，其他不动。
-
-**卡 2：语义 NS token 分组**
-
-目的：验证 `train/ns_groups.json` 的 7 个 user groups + 4 个 item groups 是否优于当前 `rankmixer` 均分 chunk。为保持 `d_model=64` 合法，需要把 `num_queries` 调为 1。
-
-```bash
---seq_encoder_type swiglu
---ns_tokenizer_type group
---ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
---num_queries 1
+--seq_encoder_type longer
+--seq_top_k 64
+--seq_causal false
+--ns_tokenizer_type rankmixer
+--ns_groups_json ""
+--user_ns_tokens 5
+--item_ns_tokens 2
+--num_queries 2
 --d_model 64
 --num_heads 4
---emb_skip_threshold 1000000
+--emb_skip_threshold 5000000
 --batch_size 128
---seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--seq_max_lens "seq_a:256,seq_b:256,seq_c:512,seq_d:512"
 --num_epochs 8
 --patience 4
 --sparse_lr 0.05
@@ -737,23 +757,11 @@ python research/code/inspect_pcvr_structure.py --parquet sample_data/demo_1000.p
 --amp_dtype bfloat16
 ```
 
-该配置中 `num_ns=7 user groups + 1 user dense + 4 item groups = 12`，`T = 1*4 + 12 = 16`，`64 % 16 == 0`。
+如果卡 2 OOM，第一退路是 `--seq_top_k 32`；第二退路是 `--batch_size 64`。不要打开 `--torch_compile`，已有经验是 compile 可能掉 AUC，速度收益不值得在冲分阶段冒险。
 
 **infer 对应关系**
 
-这两组实验都不需要改 `eval/infer.py` 的代码。原因是 `trainer.py` 保存 checkpoint 时会写 `train_config.json`，`eval/infer.py` 会优先从 checkpoint 目录读取真实训练配置，包括：
-
-```text
-seq_encoder_type
-ns_tokenizer_type
-ns_groups_json
-num_queries
-emb_skip_threshold
-seq_max_lens
-batch_size
-```
-
-但提交官方 eval 前必须确认 checkpoint 目录包含：
+这两组实验都不需要改 `eval/infer.py`。提交官方 eval 前确认 checkpoint 目录包含：
 
 ```text
 model.pt
@@ -761,15 +769,7 @@ train_config.json
 schema.json
 ```
 
-对于卡 2 的 group tokenizer，还要确认 checkpoint 目录包含：
-
-```text
-ns_groups.json
-```
-
-如果缺 `train_config.json`，`eval/infer.py` 会走 `_FALLBACK_MODEL_CFG`，它只能匹配默认 rankmixer 配置，无法同时匹配这两组实验，容易 shape mismatch。
-
-**结果记录**
+`eval/infer.py` 会优先从 `train_config.json` 读取 `seq_encoder_type / seq_top_k / ns_tokenizer_type / num_queries / emb_skip_threshold / seq_max_lens / batch_size`。如果缺 `train_config.json`，fallback 只能匹配默认 rankmixer 配置，结构实验容易 shape mismatch。
 
 每个实验至少记录：
 
@@ -777,7 +777,435 @@ ns_groups.json
 best epoch
 best valid AUC / LogLoss
 official eval AUC
-是否 OOM
+是否 optimizer OOM 或 forward/backward OOM
 GPU MEM / DATA / CPU / GPU 利用率
-是否出现 train_config/schema/ns_groups sidecar
+checkpoint sidecar 是否齐全
 ```
+
+### 11.11 2026-05-01 训练与官方 eval 反馈
+
+平台每天官方 eval 次数有限（当前经验：一天约 3 次），因此后续要把每一次 eval 当成“验证一个关键假设”，不能只提交 valid AUC 最高的 checkpoint。
+
+| 实验 | 关键配置 | 参数量 | Best valid | 官方 eval AUC | 推理耗时 | 结论 |
+|---|---|---:|---:|---:|---:|---|
+| RankMixer 5M short seq | `swiglu, threshold=5M, seq=128/128/256/256` | 305.9M | 0.861063@epoch6 | 0.809921 | 129.65s | 当前官方最高；作为主基线 |
+| RankMixer 5M seq*2 | `swiglu, threshold=5M, seq=256/256/512/512` | 305.9M | 0.862731@epoch6 | 0.809907 | 232.36s | valid 明显提升但官方基本持平且推理慢约 1.79 倍；不作为主线 |
+| RankMixer 7M short seq | `swiglu, threshold=7M, seq=128/128/256/256` | 674.8M | 0.861692@epoch7 | 0.806861 | 待补 | 参数量约 2.2 倍于 5M，但官方明显下降；停止阈值上探 |
+
+长序列实验的核心诊断：
+
+```text
+seq*2 best valid AUC: 0.862731@epoch6
+seq*2 valid LogLoss: 0.223918
+seq*2 official eval AUC: 0.809907
+5M short official eval AUC: 0.809921
+```
+
+这说明“加长序列”确实改善当前 valid split，但没有改善官方 test，且推理耗时从 `129.65s` 增至 `232.36s`。当前不应继续盲目加长序列或加深模型，应该优先处理 valid/test 不一致。
+
+7M 阈值实验的核心诊断：
+
+```text
+7M total params: 674,819,905
+7M sparse params: 672,358,336
+7M best valid AUC: 0.861692@epoch7
+7M reinit: 99 embeddings, kept 1
+```
+
+与 5M 相比，7M 多恢复了一个高基数 embedding 级别的参数量（sparse tensors 从 99/303.4M 增至 100/672.4M），但 valid 没有同步提升，官方 eval 也从 `0.809921` 降到 `0.806861`。结论：阈值上探已经进入噪声/分布偏差区间，后续固定 `emb_skip_threshold=5000000`。
+
+**下一步优先级（2026-05-01 晚）**
+
+1. 固定当前主线：`swiglu + rankmixer + emb_skip_threshold=5000000 + short seq + full reinit`。
+2. 不再继续：`7M/10M threshold`、`seq*2`、`group + num_queries=1`。
+3. 已新增最小代码开关 `--valid_split_mode {tail,head,middle,random,time_tail}`。默认 `tail` 保持旧行为；`time_tail` 会按 Row Group 的 `timestamp` 最大值排序后取最新 Row Groups 做 valid，并打印 train/valid 时间范围。
+4. 若 time-tail 官方 eval 优于历史 tail-valid，再把它升级为后续统一实验协议；否则保持历史 tail-valid。`random` 只作为诊断工具，不作为冲分默认，因为外部经验提示官方 test 可能是时间切片。
+5. 训练/评估同步边界：本次 `valid_split_mode` 只改变训练阶段 train/valid RowGroup 切分和 best checkpoint 选择，不影响官方 test 推理，所以不需要改 `eval/dataset.py` 或 `eval/infer.py`。以后若改模型结构，要同步 `train/model.py` 与 `eval/model.py`；若改输入特征构造、time bucket、clip/OOV 逻辑，则必须同步 `train/dataset.py` 与 `eval/dataset.py`。
+6. 今晚两卡分别验证：
+   - 数据/选模侧：`valid_split_mode=time_tail`，让 valid 明确按 timestamp 最新 Row Groups 选择，而不是依赖文件名顺序。
+   - 结构侧：公平重跑 semantic group，保留 `num_queries=2`，用 `d_model=80` 满足 `T=20` 的 RankMixer 约束，并使用同样的 time-tail 协议。
+
+**卡 1：5M short seq + time-tail RowGroup valid**
+
+目的：最小代码改动验证“按时间切 valid”是否比历史文件尾部 valid 更贴近官方 test。该实验不改变模型结构，若官方提升，说明 valid/test 不一致主要来自 RowGroup 时间切分方式，后续所有实验应统一 time-tail 选模。
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type rankmixer
+--ns_groups_json ""
+--user_ns_tokens 5
+--item_ns_tokens 2
+--num_queries 2
+--d_model 64
+--num_heads 4
+--emb_skip_threshold 5000000
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--valid_ratio 0.1
+--valid_split_mode time_tail
+--seed 42
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+日志中应出现类似：
+
+```text
+Row Group split (time_tail): ...
+valid index sample=...
+Row Group train timestamp range: ...
+Row Group valid timestamp range: ...
+```
+
+**卡 2：公平 semantic group + query=2**
+
+目的：修正此前 group 实验不公平的问题。旧 group 实验为了 `d_model=64,T=16` 把 `num_queries` 从 2 降到 1，序列 query 容量下降；这次改为 `d_model=80,num_queries=2`，让 `T=2*4+12=20` 且 `80%20==0`。
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type group
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--num_queries 2
+--d_model 80
+--num_heads 4
+--emb_skip_threshold 5000000
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--valid_ratio 0.1
+--valid_split_mode time_tail
+--seed 42
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+如果卡 2 OOM，优先 `--batch_size 64`；不要同时改回 `num_queries=1`，否则又变成旧实验。该实验如果官方 eval 仍低于 5M 主线，才真正说明当前人工语义 group 不如 RankMixer 分块。
+
+**额度策略（2026-05-02 更新）**
+
+官方规则是：每日提交次数上限每 24 小时重置一次，重置时间为游戏时间 15:59:59；每个团队每个连续 24 小时内最多提交 3 个评估任务，失败或已停止任务不计入。也就是说训练任务本身不消耗官方 eval 次数，真正要节省的是官方评估提交。
+
+若当天只剩 2 次 eval 额度，仍应至少保留 1 次给当前最关键 checkpoint：
+
+```text
+训练可以多开；官方 eval 只提交最值得验证的 checkpoint
+```
+
+当前仍优先官方 eval `卡 1：5M short seq + time-tail RowGroup valid`。它是所有后续实验协议的前提判断：如果 time-tail 的官方 eval 更好，后续 group、loss、特征工程都应使用 time-tail；如果不更好，后续仍使用历史 tail-valid。
+
+若今晚还想多开训练，可训练一个高信息混合实验，等训练日志出来后再决定是否占用官方 eval。
+
+**平台代码更新清单**
+
+每次给实验配置时同时记录“平台要更新哪些代码”：
+
+| 实验 | 平台训练代码需要更新 | 平台 eval 代码需要更新 | 说明 |
+|---|---|---|---|
+| time-tail valid | `train/dataset.py`, `train/train.py`, `train/run.sh` 或 `script_args` | 不需要 | `valid_split_mode` 只影响训练切分和 best checkpoint 选择 |
+| 公平 group | 同上，另需确保 `train/ns_groups.json` 存在 | 不需要 | 结构超参由 `train_config.json` 传给 `eval/infer.py`；checkpoint sidecar 要包含 `ns_groups.json` |
+| 改模型结构代码 | `train/model.py` | `eval/model.py` | 两端复制关系，必须同步 |
+| 改输入特征/time/OOV | `train/dataset.py` | `eval/dataset.py` | 输入构造必须线上线下一致 |
+| 只改 loss/optimizer/warmup/reinit | `train/trainer.py` / `train/train.py` | 不需要 | 训练策略不进入推理 |
+
+**今晚额外训练：公平 group + time-tail + focal**
+
+这是一个“冲分型混合实验”，不是干净消融。它同时验证三件事：
+
+- 公平语义分组：`group + num_queries=2 + d_model=80`
+- 时间外推选模：`valid_split_mode=time_tail`
+- 高分经验中低成本可用项：`loss_type=focal`
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type group
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--num_queries 2
+--d_model 80
+--num_heads 4
+--emb_skip_threshold 5000000
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--valid_ratio 0.1
+--valid_split_mode time_tail
+--seed 42
+--num_epochs 8
+--patience 4
+--sparse_lr 0.05
+--dropout_rate 0.01
+--loss_type focal
+--focal_alpha 0.5
+--focal_gamma 2.0
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--amp
+--amp_dtype bfloat16
+```
+
+平台更新清单：
+
+```text
+必须更新训练侧：train/dataset.py, train/train.py, train/run.sh 或 script_args
+必须包含：train/ns_groups.json
+官方 eval 侧：不需要改代码；确认 checkpoint sidecar 有 train_config.json/schema.json/ns_groups.json
+```
+
+是否提交官方 eval 的判断：
+
+- 若 valid AUC、LogLoss、prob_mean 同时健康，且 best epoch 不明显晚于当前主线，可考虑占用一次 eval。
+- 若 focal 导致 `prob_mean` 明显偏离 `label_mean`、LogLoss 变差很多，即使 AUC 高也谨慎提交。
+
+**第三优先级：参考高分经验**
+
+等 time-tail 和公平 group 结果回来后，再结合别人 `0.824` 级别经验安排下一轮：
+
+- `scale + lr warmup`：需要先明确 scale 作用点；warmup 可作为优化器侧最小代码改动。
+- 特征处理：优先级很高，但改输入特征必须同步 train/eval dataset。
+- `focal loss`：代码已支持，但默认 `focal_alpha=0.1` 未必适合当前正样本比例；若试，建议单独消融。
+- 时间特征：当前已有“序列行为时间戳相对曝光 timestamp 的 time-delta bucket”。外部经验提示官方 test 可能集中在周日/周一的 23/00/01 附近，直接加绝对 hour/week bucket 曾掉点，说明绝对时间特征容易学到分布偏差；后续更优先做序列行为时间戳的 recency/间隔特征或 time-tail 验证，而不是先加裸 hour/week。
+- 不建议：关闭 sparse reinit、batch 内 resample，二者已有负面经验或外部掉点经验。
+
+### 11.12 2026-05-02 结果回填：time-tail 与混合 focal
+
+本轮两个结果都说明：当前 valid AUC 仍然不能直接代表官方 test，尤其不能只看 best valid AUC 决定提交。
+
+| 实验 | 关键配置 | Best valid | 官方 eval AUC | 诊断结论 |
+|---|---|---:|---:|---|
+| 5M short seq + time-tail | `rankmixer, swiglu, threshold=5M, valid_split_mode=time_tail, BCE` | 0.862431@epoch6 | 0.806627 | official 明显低于历史主线 0.809921；time-tail RowGroup valid 不应升级为默认协议 |
+| semantic group + d80 + focal | `group, d_model=80, num_queries=2, threshold=5M, time_tail, focal alpha=0.5` | 0.861039@epoch5 | 未提交 | `prob_mean≈0.24` 远高于 `label_mean≈0.0967`，LogLoss/Brier 明显恶化，不建议占用官方 eval |
+
+time-tail 的关键问题：日志中 train/valid timestamp range 仍然高度重叠，说明 RowGroup 的 `max(timestamp)` 排序并没有构造出真正贴近官方 test 的时间外推验证集。它只是换了一种 RowGroup 选择方式，不能解决 test 可能集中在特殊星期/小时切片的问题。因此后续默认仍回到历史 `tail`，除非我们做出更强的数据诊断或显式按样本级时间/星期/小时重构 split。
+
+混合 focal 的关键问题：这次不是“公平 group”结论。它同时改了 `group + d_model=80 + time_tail + focal_alpha=0.5`，而 focal 已经把概率校准明显推坏：
+
+```text
+valid label_mean ≈ 0.096731
+valid prob_mean  ≈ 0.234 - 0.252
+valid LogLoss    ≈ 0.320 - 0.337
+```
+
+所以该实验不适合提交官方 eval，也不能用来否定 semantic group。若后续要验证 group，应该使用 `BCE + 历史 tail + d_model=80 + num_queries=2` 做干净对照；若后续要验证 focal，应回到 RankMixer 主线单独试，且优先尝试更小的 `focal_alpha`，不要再用 `0.5` 作为默认。
+
+**当前主线决策**
+
+1. 继续把 `RankMixer 5M short seq + BCE + full reinit + tail-valid` 视为当前线上最好基线，官方 eval AUC `0.809921`。
+2. 暂停 `7M/10M threshold`、`seq*2`、`time_tail`、`focal_alpha=0.5`。
+3. 下一步更高价值方向转向数据和特征：测试集星期/小时分布诊断、item 侧特征、pair 特征、序列行为时间戳的相对 recency/间隔特征、优化器 warmup/scale。
+4. 如果今晚还训练一个模型，优先选“单变量、可解释”的实验，不再把 group、time-tail、focal 混在一起。
+
+### 11.13 Eval 侧 test 分布诊断日志
+
+2026-05-02 新增 `eval/infer.py` 的只读诊断日志，目标是解释 valid/test 不一致，而不是改变预测结果。该改动只在官方 eval 推理遍历 test batch 时统计分布，不改变 `ModelInput`、logits、probability 或 `predictions.json`。
+
+官方 eval 日志中会出现：
+
+```text
+Eval data diagnostics: samples=...
+Eval data diagnostics: timestamp_min=..., timestamp_max=...
+Eval data diagnostics: timestamp_span_hours=...
+Eval data diagnostics: top UTC hours=...
+Eval data diagnostics: top CN hours=...
+Eval data diagnostics: top CN weekdays=...
+Eval data diagnostics: user_int_zero_rate=..., item_int_zero_rate=...
+Eval data diagnostics: seq_a len_avg=..., len_max=..., nonzero_rate=..., len_bins=...
+Eval data diagnostics: seq_a time_bucket_zero_rate=..., top_nonzero_buckets=...
+```
+
+使用方式：
+
+```text
+平台 eval 侧必须更新：eval/infer.py
+平台 eval 侧不用更新：eval/dataset.py / eval/model.py，除非后续真的改输入构造或模型结构
+平台 train 侧不用因为这个诊断更新代码
+```
+
+拿到日志后优先判断：
+
+1. `top CN weekdays / top CN hours` 是否验证“test 集中在周日/周一、23/00/01 附近”。
+2. `timestamp_span_hours` 是否很窄，如果很窄，说明官方 test 是强时间切片，当前 RowGroup valid 相关性天然有限。
+3. 各 `seq_* len_avg / len_bins / time_bucket` 是否和训练 valid 明显不同。如果 test 短序列更多，继续加长 seq 没意义；如果某个域更活跃，再考虑给该域更多 query 或特征工程。
+4. `user_int_zero_rate / item_int_zero_rate` 是否异常高。若 item 侧漂移更明显，优先做 item/pair 特征处理。
+
+### 11.14 2026-05-02 Transformer 5M 与官方 test 分布
+
+`Transformer + threshold=5M + short seq + full reinit + tail-valid` 已完成官方 eval：
+
+```text
+official eval AUC = 0.80656
+best valid AUC = 0.860758@epoch4
+```
+
+与当前主线对比：
+
+| 实验 | seq encoder | threshold | Best valid | 官方 eval AUC | 结论 |
+|---|---|---:|---:|---:|---|
+| RankMixer 5M short seq | `swiglu` | 5M | 0.861063@epoch6 | 0.809921 | 当前最佳 |
+| RankMixer 5M short seq | `transformer` | 5M | 0.860758@epoch4 | 0.80656 | 明显低于 SwiGLU，暂不回退 Transformer |
+
+因此，之前“是否可以不用 SwiGLU”的疑问已经有干净答案：在相同 `threshold=5M`、相同短序列、相同 full reinit 下，Transformer 官方 eval 低约 `0.00336`。当前继续保留 `swiglu`。
+
+本次更重要的是 eval 侧分布诊断第一次跑通，官方 test 分布如下：
+
+```text
+samples = 310000
+timestamp_min = 1774222835
+timestamp_max = 1774228424
+timestamp_span_hours = 1.55
+top UTC hours = 0:65.42%, 23:20.91%, 1:13.67%
+top CN hours = 8:65.42%, 7:20.91%, 9:13.67%
+top CN weekdays = Mon:100.00%
+user_int_zero_rate = 0.820618
+item_int_zero_rate = 0.674320
+```
+
+这确认了外部经验中的关键信息：官方 test 是一个极窄时间窗口，集中在周一早上（按 UTC 则是 23/0/1）。当前 train/valid 的 RowGroup tail 或 time_tail 都无法构造出这样窄的验证集，因为 RowGroup 内时间范围高度混杂，valid timestamp range 很宽且与 train 重叠。
+
+序列侧 test 分布：
+
+```text
+seq_a len_avg=120.666 / max=128
+seq_b len_avg=111.716 / max=128
+seq_c len_avg=225.077 / max=256
+seq_d len_avg=251.505 / max=256
+```
+
+四个序列域在 test 上几乎都接近截断上限，说明序列确实有长信息；但 `seq*2` 官方 eval 没涨，意味着“单纯加长长度”不够，可能需要更会利用 recent/interval/time bucket 的序列建模，而不是继续把 max_len 翻倍。
+
+**当前更新后的优先级**
+
+1. 固定主线：`swiglu + rankmixer + threshold=5M + short seq + BCE + full reinit`。
+2. 不再优先尝试：`transformer`、`time_tail RowGroup split`、`seq*2`、`7M threshold`、`focal_alpha=0.5`。
+3. 下一步重点转向 test-aware 数据/特征：按官方 test 的周一窄时间窗口理解 train/valid，优先做 item 侧、pair 特征、序列 recency/interval 特征，而不是裸 hour/week 特征。
+4. 如果继续做验证集修复，应做样本级时间窗口或 test-like weighted validation，而不是 RowGroup 级 `time_tail`。
+
+### 11.15 样本级 time-window valid
+
+2026-05-02 新增训练侧 `--valid_split_mode time_window`，用于修复 RowGroup 级切分过粗的问题。该模式会：
+
+```text
+cutoff_ts = train_global_max_timestamp - valid_time_window_hours * 3600
+train = timestamp < cutoff_ts
+valid = timestamp >= cutoff_ts
+```
+
+实现细节：
+
+- RowGroup 只用于减少扫描范围；
+- 真正的 train/valid 决策在 `PCVRParquetDataset` 内按每一行 timestamp 过滤；
+- 这是训练侧切分与选 checkpoint 的改动，不影响官方 eval 推理链路；
+- 平台需要更新 `train/dataset.py` 与 `train/train.py`；
+- 若只使用现有模型做官方 eval，不需要这个训练侧改动。
+
+实现注意：样本级过滤后某些 batch 可能只剩很少行，`_seq_domains` 这类以下划线开头的元信息必须作为静态字段保留，不能按行过滤或 shuffle。2026-05-02 已修复一次因 `_seq_domains` 被误判为按行 list 导致的 `KeyError: 'seq_a'`。
+
+推荐第一组实验：
+
+```bash
+--seq_encoder_type swiglu
+--ns_tokenizer_type rankmixer
+--ns_groups_json "${SCRIPT_DIR}/ns_groups.json"
+--user_ns_tokens 5
+--item_ns_tokens 2
+--num_queries 2
+--d_model 64
+--num_heads 4
+--num_hyformer_blocks 2
+--emb_skip_threshold 5000000
+--batch_size 128
+--seq_max_lens "seq_a:128,seq_b:128,seq_c:256,seq_d:256"
+--valid_split_mode time_window
+--valid_time_window_hours 2.0
+--loss_type bce
+--sparse_lr 0.05
+--dropout_rate 0.01
+--reinit_sparse_after_epoch 0
+--reinit_cardinality_threshold 0
+--num_epochs 8
+--patience 4
+--amp
+--amp_dtype bfloat16
+```
+
+判断方式：
+
+1. 如果 time-window valid best epoch 与历史 tail-valid 选出的 epoch 接近，且官方 eval 不低于 `0.809921`，说明样本级窄窗口 valid 更可信，可升级为后续选模协议。
+2. 如果 valid AUC 明显降低但 official 提升，说明旧 valid 确实误导，后续应以 time-window valid 作为主诊断。
+3. 如果 valid/official 都下降，说明“只改切分”不够，下一步要做 test-aware 特征：序列 recency/interval、item 侧、pair 特征和优化器 warmup/scale。
+
+下一阶段特征方向优先级：
+
+- 序列时间：不要裸加 hour/week；优先利用行为时间戳和曝光时间的相对间隔，例如 recent bucket、最近行为距曝光、不同序列域的 recency 汇总。
+- item 侧：官方 test 时间窗口窄，item/广告侧漂移可能比 user 侧更强，应优先分析 item_int 覆盖和零值率。
+- pair 特征：用户-物品、物品-序列最近行为之间的交叉更可能对 PCVR 排序有效。
+
+### 11.16 2026-05-03 time-window valid 官方反馈
+
+`time_window=2h` 训练完成后，官方 eval AUC 为 `0.7883`，显著低于当前主线 `0.809921`。
+
+训练日志关键点：
+
+```text
+valid_split_mode = time_window
+valid_time_window_hours = 2.0
+cutoff_ts = 1774215635
+valid_num_samples = 322703
+best valid AUC = 0.820746@epoch6
+train label_mean ≈ 0.0876 - 0.0882
+valid label_mean = 0.113259
+official test timestamp_min = 1774222835
+official test timestamp_max = 1774228424
+```
+
+解释：官方 test 紧贴训练集最大 timestamp 之后，而 `time_window=2h` 把最接近官方 test 的训练样本全部扣出来做 valid，导致模型训练时看不到最有用的近邻时间窗口。这个切分确实让 valid 更像 test，但它牺牲了 leaderboard 训练最关键的数据，因此不适合直接作为冲分训练协议。
+
+更新后的判断：
+
+1. `time_window` 是诊断工具，不是当前最终训练方式。
+2. 冲分模型仍应训练在尽可能多的样本上，尤其不能扣掉最后 2 小时的样本。
+3. valid/test 不一致的修复方向应转为“test-aware 特征/加权/选模”，而不是简单 holdout 最近窗口。
+4. 后续若使用 time-window，建议只在小规模诊断中观察特征分布和 epoch 趋势；最终训练仍回到全量/历史 tail 协议。
+
+下一步更合理的代码方向：
+
+- 保留 `time_window` 用于诊断；
+- 增加“全量训练 + 外部诊断 valid”的能力，或至少不要让最近 2h 被排除出训练；
+- 优先做序列 recency/interval、item 侧和 pair 特征，让模型利用“靠近 test 的时间窗口”而不是把它扣掉。
+## 2026-05-03 Experiment Handoff
+
+Current best official eval remains the short-sequence RankMixer/SwiGLU 5M setup:
+
+```text
+official eval AUC = 0.809921
+seq_encoder_type = swiglu
+ns_tokenizer_type = rankmixer
+emb_skip_threshold = 5000000
+seq_max_lens = seq_a:128,seq_b:128,seq_c:256,seq_d:256
+loss_type = bce
+sparse_lr = 0.05
+full sparse reinit = reinit_sparse_after_epoch 0 + reinit_cardinality_threshold 0
+checkpoint_select_metric = auc
+valid_split_mode = tail
+```
+
+Latest negative / low-priority results:
+
+- `use_seq_time_delta_proj=True` official eval AUC was `0.809214`; this token-level scalar delta projection is not better than the current best.
+- `train_include_valid=True + checkpoint_select_metric=last` official eval AUC was `0.80387`; validation AUC became inflated because validation rows were also trained on, so this is not a good model-selection protocol.
+- `time_window=2h` official eval AUC was `0.7883`; it removes the nearest timestamp samples from training and should stay diagnostic only.
+- `focal_alpha=0.25, gamma=2` has no official eval yet, but validation calibration is poor (`valid_prob_mean` around `0.17-0.18` versus label mean `0.0968`, LogLoss around `0.273-0.285`). Do not spend an eval on this checkpoint unless we explicitly want a focal-loss ablation.
+
+Immediate TODO:
+
+1. Submit the optimizer-direction checkpoint with `sparse_lr=0.08` for official eval. Its validation AUC is not the highest (`0.861314`), but calibration is healthy (`valid_prob_mean=0.096718`, label mean `0.096785`, LogLoss `0.224980`), so it is the cleanest pending candidate.
+2. Revisit the high-score external experience before the next code change: learning-rate warmup / scale, optimizer details, item-side feature handling, pair features, and sequence recency / interval aggregation.
+3. Keep the current best `0.809921` config as the rollback baseline. Avoid more runs on pure valid split changes, `train_include_valid`, `seq*2`, `7M`, `Transformer 5M`, and the current scalar time-delta projection unless a new hypothesis changes the evidence.

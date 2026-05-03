@@ -88,6 +88,29 @@ def parse_args() -> argparse.Namespace:
                         help='Fraction of training Row Groups to use (takes the first N%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
+    parser.add_argument('--valid_split_mode', type=str, default='tail',
+                        choices=['tail', 'head', 'middle', 'random', 'time_tail', 'time_window'],
+                        help='Which Row Groups to reserve for validation. '
+                             'tail keeps the historical behavior; time_tail sorts '
+                             'Row Groups by timestamp; random/head/middle are '
+                             'diagnostics for train/valid/test distribution drift; '
+                             'time_window uses sample-level timestamp filtering.')
+    parser.add_argument('--valid_time_window_hours', type=float, default=0.0,
+                        help='When --valid_split_mode=time_window, use the last '
+                             'N hours by sample timestamp as validation and all '
+                             'earlier samples as training. Example: 2.0 roughly '
+                             'matches the official test span observed on 2026-05-02.')
+    parser.add_argument('--train_include_valid', action='store_true', default=False,
+                        help='Let the training loader include validation rows. '
+                             'The validation loader is still built and logged, '
+                             'but its metrics become monitoring signals rather '
+                             'than strict holdout metrics.')
+    parser.add_argument('--checkpoint_select_metric', type=str, default='auc',
+                        choices=['auc', 'last'],
+                        help='How to choose the single platform-facing best_model. '
+                             'auc keeps the historical best-valid-AUC behavior; '
+                             'last overwrites best_model at every validation, '
+                             'which is useful when training includes validation rows.')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
@@ -143,6 +166,10 @@ def parse_args() -> argparse.Namespace:
                         help='Enable RoPE positional encoding in sequence attention')
     parser.add_argument('--rope_base', type=float, default=10000.0,
                         help='RoPE base frequency (default 10000)')
+    parser.add_argument('--use_seq_time_delta_proj', action='store_true', default=False,
+                        help='Add a dense projection of normalized log timestamp '
+                             'gap to every sequence token, in addition to the '
+                             'existing discrete time-bucket embedding.')
 
     # Loss function.
     parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
@@ -255,6 +282,9 @@ def main() -> None:
         schema_path=schema_path,
         batch_size=args.batch_size,
         valid_ratio=args.valid_ratio,
+        valid_split_mode=args.valid_split_mode,
+        valid_time_window_hours=args.valid_time_window_hours,
+        train_include_valid=args.train_include_valid,
         train_ratio=args.train_ratio,
         num_workers=args.num_workers,
         buffer_batches=args.buffer_batches,
@@ -307,6 +337,7 @@ def main() -> None:
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
+        "use_seq_time_delta_proj": args.use_seq_time_delta_proj,
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
         "ns_tokenizer_type": args.ns_tokenizer_type,
@@ -372,6 +403,7 @@ def main() -> None:
         train_config=vars(args),
         amp=args.amp,
         amp_dtype=args.amp_dtype,
+        checkpoint_select_metric=args.checkpoint_select_metric,
     )
 
     trainer.train()

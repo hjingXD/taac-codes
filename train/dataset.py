@@ -37,6 +37,50 @@ except ImportError:  # pragma: no cover
     npt = _NptFallback()  # type: ignore[assignment]
 
 
+def _get_row_group_timestamp_range(
+    pf: pq.ParquetFile,
+    row_group_idx: int,
+    timestamp_col_idx: int,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Return min/max timestamp for a Row Group using metadata when possible."""
+    if timestamp_col_idx < 0:
+        return None, None
+
+    row_group_meta = pf.metadata.row_group(row_group_idx)
+    try:
+        stats = row_group_meta.column(timestamp_col_idx).statistics
+        if stats is not None and stats.has_min_max:
+            return int(stats.min), int(stats.max)
+    except Exception:
+        pass
+
+    try:
+        table = pf.read_row_group(row_group_idx, columns=['timestamp'])
+        values = table['timestamp'].to_numpy(zero_copy_only=False)
+        if len(values) == 0:
+            return None, None
+        return int(np.min(values)), int(np.max(values))
+    except Exception:
+        return None, None
+
+
+def _log_rg_time_range(
+    name: str,
+    rg_info: List[Tuple[str, int, int, Optional[int], Optional[int]]],
+    indices: List[int],
+) -> None:
+    """Log timestamp range for a selected set of Row Groups."""
+    mins = [rg_info[idx][3] for idx in indices if rg_info[idx][3] is not None]
+    maxs = [rg_info[idx][4] for idx in indices if rg_info[idx][4] is not None]
+    if not mins or not maxs:
+        logging.info(f"Row Group {name} timestamp range: unavailable")
+        return
+    logging.info(
+        f"Row Group {name} timestamp range: "
+        f"min={min(mins)}, max={max(maxs)}"
+    )
+
+
 # ─────────────────────────── Feature Schema ──────────────────────────────────
 
 
@@ -151,6 +195,9 @@ class PCVRParquetDataset(IterableDataset):
         shuffle: bool = True,
         buffer_batches: int = 20,
         row_group_range: Optional[Tuple[int, int]] = None,
+        row_group_indices: Optional[List[int]] = None,
+        timestamp_min: Optional[int] = None,
+        timestamp_max: Optional[int] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
     ) -> None:
@@ -167,6 +214,14 @@ class PCVRParquetDataset(IterableDataset):
             buffer_batches: shuffle buffer size in units of batches.
             row_group_range: ``(start, end)`` slice of Row Groups; ``None`` to
                 use all Row Groups.
+            row_group_indices: explicit Row Group indices into the global
+                file-order Row Group list. Mutually exclusive with
+                ``row_group_range``. This is used for non-tail validation
+                splits such as random or middle slices.
+            timestamp_min: optional inclusive lower bound for row-level
+                timestamp filtering.
+            timestamp_max: optional exclusive upper bound for row-level
+                timestamp filtering.
             clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
@@ -188,6 +243,8 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.timestamp_min = timestamp_min
+        self.timestamp_max = timestamp_max
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -199,7 +256,19 @@ class PCVRParquetDataset(IterableDataset):
             for i in range(pf.metadata.num_row_groups):
                 self._rg_list.append((f, i, pf.metadata.row_group(i).num_rows))
 
-        if row_group_range is not None:
+        if row_group_range is not None and row_group_indices is not None:
+            raise ValueError("row_group_range and row_group_indices are mutually exclusive")
+
+        if row_group_indices is not None:
+            max_idx = len(self._rg_list) - 1
+            bad = [idx for idx in row_group_indices if idx < 0 or idx > max_idx]
+            if bad:
+                raise IndexError(
+                    f"row_group_indices contains out-of-range values {bad[:5]} "
+                    f"for {len(self._rg_list)} Row Groups"
+                )
+            self._rg_list = [self._rg_list[idx] for idx in row_group_indices]
+        elif row_group_range is not None:
             start, end = row_group_range
             self._rg_list = self._rg_list[start:end]
 
@@ -220,12 +289,14 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
+        self._buf_seq_td = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.float32)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -268,6 +339,10 @@ class PCVRParquetDataset(IterableDataset):
             f"PCVRParquetDataset: {self.num_rows} rows from "
             f"{len(self._parquet_files)} file(s), batch_size={batch_size}, "
             f"buffer_batches={buffer_batches}, shuffle={shuffle}")
+        if self.timestamp_min is not None or self.timestamp_max is not None:
+            logging.info(
+                "PCVRParquetDataset timestamp filter: min=%s inclusive, max=%s exclusive",
+                self.timestamp_min, self.timestamp_max)
 
     def _load_schema(self, schema_path: str, seq_max_lens: Dict[str, int]) -> None:
         """Populate per-group schema information from ``schema_path``."""
@@ -346,6 +421,9 @@ class PCVRParquetDataset(IterableDataset):
             pf = pq.ParquetFile(file_path)
             for batch in pf.iter_batches(batch_size=self.batch_size, row_groups=[rg_idx]):
                 batch_dict = self._convert_batch(batch)
+                batch_dict = self._filter_batch_by_timestamp(batch_dict)
+                if batch_dict is None:
+                    continue
                 if self.shuffle and self.buffer_batches > 1:
                     buffer.append(batch_dict)
                     if len(buffer) >= self.buffer_batches:
@@ -360,6 +438,43 @@ class PCVRParquetDataset(IterableDataset):
         del buffer
         gc.collect()
 
+    def _filter_batch_by_timestamp(
+        self, batch: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Apply row-level timestamp filtering after conversion.
+
+        RowGroup-level slicing is too coarse for the official test window,
+        which can be only a few hours wide. This filter keeps the input
+        construction unchanged while allowing sample-level time-window valid.
+        """
+        if self.timestamp_min is None and self.timestamp_max is None:
+            return batch
+
+        timestamps = batch['timestamp']
+        mask = torch.ones_like(timestamps, dtype=torch.bool)
+        if self.timestamp_min is not None:
+            mask &= timestamps >= int(self.timestamp_min)
+        if self.timestamp_max is not None:
+            mask &= timestamps < int(self.timestamp_max)
+
+        if not bool(mask.any()):
+            return None
+
+        idx = torch.nonzero(mask, as_tuple=False).squeeze(1)
+        n_rows = int(timestamps.shape[0])
+        filtered: Dict[str, Any] = {}
+        idx_list = idx.tolist()
+        for k, v in batch.items():
+            if k.startswith('_'):
+                filtered[k] = v
+            elif isinstance(v, torch.Tensor) and v.shape[0] == n_rows:
+                filtered[k] = v[idx]
+            elif isinstance(v, list) and len(v) == n_rows:
+                filtered[k] = [v[i] for i in idx_list]
+            else:
+                filtered[k] = v
+        return filtered
+
     def _flush_buffer(
         self, buffer: List[Dict[str, Any]]
     ) -> Iterator[Dict[str, Any]]:
@@ -367,18 +482,32 @@ class PCVRParquetDataset(IterableDataset):
         re-slice and yield batch-sized chunks.
         """
         merged: Dict[str, torch.Tensor] = {}
-        non_tensor_keys: Dict[str, Any] = {}
+        row_list_keys: Dict[str, List[Any]] = {}
+        static_keys: Dict[str, Any] = {}
         for k in buffer[0].keys():
-            if isinstance(buffer[0][k], torch.Tensor):
+            if k.startswith('_'):
+                static_keys[k] = buffer[0][k]
+            elif isinstance(buffer[0][k], torch.Tensor):
                 merged[k] = torch.cat([b[k] for b in buffer], dim=0)
+            elif all(
+                isinstance(b[k], list) and len(b[k]) == int(b['label'].shape[0])
+                for b in buffer
+            ):
+                values: List[Any] = []
+                for b in buffer:
+                    values.extend(b[k])
+                row_list_keys[k] = values
             else:
-                non_tensor_keys[k] = buffer[0][k]
+                static_keys[k] = buffer[0][k]
         total_rows = merged['label'].shape[0]
         rand_idx = torch.randperm(total_rows) if self.shuffle else torch.arange(total_rows)
         for i in range(0, total_rows, self.batch_size):
             end = min(i + self.batch_size, total_rows)
             batch: Dict[str, Any] = {k: v[rand_idx[i:end]] for k, v in merged.items()}
-            batch.update(non_tensor_keys)
+            idx_list = rand_idx[i:end].tolist()
+            for k, values in row_list_keys.items():
+                batch[k] = [values[j] for j in idx_list]
+            batch.update(static_keys)
             yield batch
         del merged
         buffer.clear()
@@ -630,6 +759,8 @@ class PCVRParquetDataset(IterableDataset):
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
             time_bucket[:] = 0
+            time_delta = self._buf_seq_td[domain][:B]
+            time_delta[:] = 0.0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -647,6 +778,11 @@ class PCVRParquetDataset(IterableDataset):
 
                 ts_expanded = timestamps.reshape(-1, 1)
                 time_diff = np.maximum(ts_expanded - ts_padded, 0)
+                max_delta = int(BUCKET_BOUNDARIES[-1])
+                clipped_diff = np.minimum(time_diff, max_delta)
+                log_delta = np.log1p(clipped_diff) / np.log1p(max_delta)
+                log_delta[ts_padded == 0] = 0.0
+                time_delta[:] = log_delta.astype(np.float32)
                 # np.searchsorted returns values in [0, len(BUCKET_BOUNDARIES)].
                 # After +1 the nominal range is [1, len(BUCKET_BOUNDARIES)+1];
                 # the upper bound only appears when time_diff exceeds the
@@ -665,6 +801,7 @@ class PCVRParquetDataset(IterableDataset):
                 time_bucket[:] = buckets
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+            result[f'{domain}_time_delta'] = torch.from_numpy(time_delta.copy())
 
         return result
 
@@ -674,6 +811,9 @@ def get_pcvr_data(
     schema_path: str,
     batch_size: int = 256,
     valid_ratio: float = 0.1,
+    valid_split_mode: str = 'tail',
+    valid_time_window_hours: float = 0.0,
+    train_include_valid: bool = False,
     train_ratio: float = 1.0,
     num_workers: int = 16,
     buffer_batches: int = 20,
@@ -685,8 +825,14 @@ def get_pcvr_data(
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
 
-    The validation split is taken as the last ``valid_ratio`` fraction of Row
-    Groups (in the file order returned by ``glob``).
+    By default the validation split is taken as the last ``valid_ratio``
+    fraction of Row Groups (in the file order returned by ``glob``). Other
+    split modes are available to diagnose train/valid/test distribution drift.
+    ``valid_split_mode='time_window'`` uses row-level timestamp filtering:
+    validation keeps the last ``valid_time_window_hours`` hours and training
+    keeps all earlier samples.
+    ``train_include_valid=True`` keeps the validation loader as a monitor but
+    lets the training loader scan all Row Groups / timestamps.
 
     Returns:
         A tuple ``(train_loader, valid_loader, train_dataset)``. The third
@@ -702,23 +848,104 @@ def get_pcvr_data(
     rg_info = []
     for f in pq_files:
         pf = pq.ParquetFile(f)
+        timestamp_col_idx = pf.schema_arrow.get_field_index('timestamp')
         for i in range(pf.metadata.num_row_groups):
-            rg_info.append((f, i, pf.metadata.row_group(i).num_rows))
+            min_ts, max_ts = _get_row_group_timestamp_range(
+                pf, i, timestamp_col_idx)
+            rg_info.append((f, i, pf.metadata.row_group(i).num_rows, min_ts, max_ts))
     total_rgs = len(rg_info)
 
     n_valid_rgs = max(1, int(total_rgs * valid_ratio))
-    n_train_rgs = total_rgs - n_valid_rgs
+    all_indices = list(range(total_rgs))
+    split_mode = valid_split_mode.lower().strip()
+
+    train_timestamp_min = None
+    train_timestamp_max = None
+    valid_timestamp_min = None
+    valid_timestamp_max = None
+
+    if split_mode == 'tail':
+        valid_indices = all_indices[total_rgs - n_valid_rgs:]
+    elif split_mode == 'head':
+        valid_indices = all_indices[:n_valid_rgs]
+    elif split_mode == 'middle':
+        start = max(0, (total_rgs - n_valid_rgs) // 2)
+        valid_indices = all_indices[start:start + n_valid_rgs]
+    elif split_mode == 'random':
+        rng = random.Random(seed)
+        valid_indices = sorted(rng.sample(all_indices, n_valid_rgs))
+    elif split_mode == 'time_tail':
+        def _max_ts(idx: int) -> Tuple[int, int]:
+            _, _, _, _, max_ts = rg_info[idx]
+            return (int(max_ts) if max_ts is not None else -1, idx)
+        valid_indices = sorted(
+            sorted(all_indices, key=_max_ts)[total_rgs - n_valid_rgs:]
+        )
+    elif split_mode == 'time_window':
+        if valid_time_window_hours <= 0:
+            raise ValueError(
+                "valid_split_mode='time_window' requires "
+                "--valid_time_window_hours > 0")
+        max_ts_values = [int(r[4]) for r in rg_info if r[4] is not None]
+        if not max_ts_values:
+            raise ValueError("time_window split requires timestamp metadata")
+        global_max_ts = max(max_ts_values)
+        cutoff_ts = global_max_ts - int(valid_time_window_hours * 3600)
+        train_timestamp_max = cutoff_ts
+        valid_timestamp_min = cutoff_ts
+        # Keep only RowGroups that can contain rows on either side. The final
+        # row-level decision is made inside PCVRParquetDataset.
+        train_indices = [
+            idx for idx, (_, _, _, min_ts, _) in enumerate(rg_info)
+            if min_ts is None or int(min_ts) < cutoff_ts
+        ]
+        valid_indices = [
+            idx for idx, (_, _, _, _, max_ts) in enumerate(rg_info)
+            if max_ts is None or int(max_ts) >= cutoff_ts
+        ]
+        logging.info(
+            "Sample-level time_window split: global_max_ts=%d, "
+            "cutoff_ts=%d, valid_time_window_hours=%.3f",
+            global_max_ts, cutoff_ts, valid_time_window_hours)
+    else:
+        raise ValueError(
+            f"Unknown valid_split_mode={valid_split_mode!r}; "
+            "expected one of: tail, head, middle, random, time_tail, time_window"
+        )
+
+    if split_mode != 'time_window':
+        valid_set = set(valid_indices)
+        train_indices = [idx for idx in all_indices if idx not in valid_set]
+
+    if train_include_valid:
+        if split_mode == 'time_window':
+            train_indices = all_indices
+            train_timestamp_min = None
+            train_timestamp_max = None
+        else:
+            train_indices = all_indices
+        logging.info(
+            "train_include_valid=True: training loader includes validation "
+            "rows; validation metrics are monitors, not strict holdout metrics.")
 
     # train_ratio: use only the first N% of the training Row Groups.
     if train_ratio < 1.0:
-        n_train_rgs = max(1, int(n_train_rgs * train_ratio))
+        n_train_rgs = max(1, int(len(train_indices) * train_ratio))
+        train_indices = train_indices[:n_train_rgs]
         logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
 
-    train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
-    valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
+    train_rows = sum(rg_info[idx][2] for idx in train_indices)
+    valid_rows = sum(rg_info[idx][2] for idx in valid_indices)
 
-    logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
-                 f"{n_valid_rgs} valid ({valid_rows} rows)")
+    row_note = "pre-filter rows" if split_mode == 'time_window' else "rows"
+    logging.info(
+        f"Row Group split ({split_mode}): {len(train_indices)} train "
+        f"({train_rows} {row_note}), {len(valid_indices)} valid "
+        f"({valid_rows} {row_note}); "
+        f"valid index sample={valid_indices[:5]}...{valid_indices[-5:]}"
+    )
+    _log_rg_time_range("train", rg_info, train_indices)
+    _log_rg_time_range("valid", rg_info, valid_indices)
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -727,7 +954,9 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=shuffle_train,
         buffer_batches=buffer_batches,
-        row_group_range=(0, n_train_rgs),
+        row_group_indices=train_indices,
+        timestamp_min=train_timestamp_min,
+        timestamp_max=train_timestamp_max,
         clip_vocab=clip_vocab,
     )
 
@@ -749,7 +978,9 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=False,
         buffer_batches=0,
-        row_group_range=(n_train_rgs, total_rgs),
+        row_group_indices=valid_indices,
+        timestamp_min=valid_timestamp_min,
+        timestamp_max=valid_timestamp_max,
         clip_vocab=clip_vocab,
     )
     valid_loader = DataLoader(

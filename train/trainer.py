@@ -61,6 +61,7 @@ class PCVRHyFormerRankingTrainer:
         train_config: Optional[Dict[str, Any]] = None,
         amp: bool = False,
         amp_dtype: str = 'bfloat16',
+        checkpoint_select_metric: str = 'auc',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -110,6 +111,7 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.checkpoint_select_metric: str = checkpoint_select_metric
         self.amp_enabled: bool = bool(
             amp and str(device).startswith('cuda') and torch.cuda.is_available()
         )
@@ -128,6 +130,7 @@ class PCVRHyFormerRankingTrainer:
             f"AMP config: enabled={self.amp_enabled}, dtype={amp_dtype}, "
             f"grad_scaler_enabled={self.grad_scaler.is_enabled()}"
         )
+        logging.info(f"Checkpoint selection metric: {self.checkpoint_select_metric}")
 
     def _amp_context(self):
         if self.amp_enabled:
@@ -280,6 +283,29 @@ class PCVRHyFormerRankingTrainer:
            razor-close score that tripped ``is_likely_new_best`` but not
            ``EarlyStopping``'s own gate does not create a stray dir.
         """
+        if self.checkpoint_select_metric == 'last':
+            best_dir = os.path.join(
+                self.save_dir,
+                self._build_step_dir_name(total_step, is_best=True),
+            )
+            self.early_stopping.checkpoint_path = os.path.join(best_dir, "model.pt")
+            self._remove_old_best_dirs()
+            self._save_step_checkpoint(total_step, is_best=True, skip_model_file=False)
+            self.early_stopping.best_score = val_auc
+            self.early_stopping.best_saved_score = val_auc
+            self.early_stopping.best_extra_metrics = {
+                "best_val_AUC": val_auc,
+                "best_val_logloss": val_logloss,
+                "checkpoint_select_metric": "last",
+            }
+            self.early_stopping.counter = 0
+            self.early_stopping.early_stop = False
+            logging.info(
+                "checkpoint_select_metric=last: saved current epoch as best_model "
+                f"(monitor AUC={val_auc:.6f}, LogLoss={val_logloss:.6f})"
+            )
+            return
+
         old_best = self.early_stopping.best_score
         is_likely_new_best = (
             old_best is None
@@ -434,6 +460,7 @@ class PCVRHyFormerRankingTrainer:
         seq_data: Dict[str, torch.Tensor] = {}
         seq_lens: Dict[str, torch.Tensor] = {}
         seq_time_buckets: Dict[str, torch.Tensor] = {}
+        seq_time_deltas: Dict[str, torch.Tensor] = {}
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -442,6 +469,9 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets[domain] = device_batch.get(
                 f'{domain}_time_bucket',
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
+            seq_time_deltas[domain] = device_batch.get(
+                f'{domain}_time_delta',
+                torch.zeros(B, L, dtype=torch.float32, device=self.device))
         return ModelInput(
             user_int_feats=device_batch['user_int_feats'],
             item_int_feats=device_batch['item_int_feats'],
@@ -450,6 +480,7 @@ class PCVRHyFormerRankingTrainer:
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
+            seq_time_deltas=seq_time_deltas,
         )
 
     def _train_step(self, batch: Dict[str, Any]) -> Tuple[float, Dict[str, float]]:
