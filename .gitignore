@@ -58,3 +58,7 @@ model_full_walkthrough.ipynb
 seq_log.txt
 validation.txt
 yuyihun.txt
+
+# Local-only archives created during documentation cleanup
+archive/local_logs/
+archive/colleague_exports/

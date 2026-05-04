@@ -1,107 +1,73 @@
----
-license: cc-by-nc-4.0
-tags:
-  - TAAC2026
-  - recommendation
----
+# TAAC2026 Demo 数据说明
 
-# TAAC2026 Demo Dataset (1000 Samples) 
+本目录保存 TAAC2026 官方样例数据，用于本地理解字段结构、调试数据读取和验证特征工程逻辑。更完整的项目级说明见 [docs/2-参考资料/样例数据说明.md](../docs/2-参考资料/样例数据说明.md)。
 
+## 数据概览
 
-> [!WARNING] ⚠️**Update[2026.04.10]:**
-> This demo dataset has been updated to newest version with the following changes:
-> - The parquet file is now a **flat column layout**, with all features as top-level columns.
-> - Add a sequence feature, rename feature names and update some features.
-> Participants should refer to the updated `demo_1000.parquet` and this `README.md` for the latest schema and data details.
-
-
-A sample dataset containing 1000 user-item interaction records for the [TAAC2026 competition](https://algo.qq.com/). This dataset uses a **flat column layout** — all features are stored as individual top-level columns instead of nested structs/arrays.
-
-## Dataset Overview
-
-| Property | Value |
+| 项目 | 内容 |
 |---|---|
-| **File** | `demo_1000.parquet` |
-| **Rows** | 1,000 |
-| **Columns** | 120 |
-| **File Size** | ~39 MB |
+| 文件 | `demo_1000.parquet` |
+| 行数 | 1,000 |
+| 列数 | 120 |
+| 文件大小 | 约 39 MB |
+| 存储格式 | Parquet，flat column layout |
 
-## Columns
+flat column layout 表示所有特征都是顶层列，不使用嵌套 struct。
 
-The 120 columns fall into **6 categories**:
+## 字段类别
 
-| Category | Count | Data Type | Description |
-|---|---|---|---|
-| **ID & Label** | 5 | `int64` / `int32` | Core identifiers, label, and timestamp |
-| **User Int Features** | 46 | `int64` / `list<int64>` | Integer-valued user features (scalar or array) |
-| **User Dense Features** | 10 | `list<float>` | Float-array user features |
-| **Item Int Features** | 14 | `int64` / `list<int64>` | Integer-valued item features (scalar or array) |
-| **Domain Sequence Features** | 45 | `list<int64>` | Behavioral sequence features from 4 domains |
+| 类别 | 数量 | 数据类型 | 说明 |
+|---|---:|---|---|
+| ID & Label | 5 | `int64` / `int32` | 核心 ID、标签和时间戳 |
+| User Int Features | 46 | `int64` / `list<int64>` | 用户离散特征 |
+| User Dense Features | 10 | `list<float>` | 用户连续向量特征 |
+| Item Int Features | 14 | `int64` / `list<int64>` | 物品离散特征 |
+| Domain Sequence Features | 45 | `list<int64>` | 4 个行为域序列特征 |
 
----
+## ID 与标签列
 
-## Detailed Column Schema
-
-### ID & Label Columns (5 columns)
-
-All these 5 columns have no `null` value.
-
-| Column | Data Type | 
+| 列名 | 类型 |
 |---|---|
 | `user_id` | `int64` |
 | `item_id` | `int64` |
-| `label_type` | `int32` | 
-| `label_time` | `int64` | 
+| `label_type` | `int32` |
+| `label_time` | `int64` |
 | `timestamp` | `int64` |
 
-> [!NOTE] **Note:**
-> When `user_int_feats_{fid}` and `user_dense_feats_{fid}` share the same `{fid}`, they are aligned and jointly describe the same entity or signal.
+当前训练代码中 `label_type == 2` 为正样本，其余为负样本。
 
-### User Int Features (46 columns)
+## 用户特征
 
-- `user_int_feats_{1,3,4,48-59,82,86,92-109}`: Scalar `int64`, total 35 columns.
-- `user_int_feats_{15, 60, 62-66, 80, 89-91}`: Array `list<int64>`, total 11 columns.
+- `user_int_feats_{1,3,4,48-59,82,86,92-109}`：标量 `int64`，共 35 列。
+- `user_int_feats_{15,60,62-66,80,89-91}`：数组 `list<int64>`，共 11 列。
+- `user_dense_feats_{61-66,87,89-91}`：数组 `list<float>`，共 10 列。
 
+当 `user_int_feats_{fid}` 与 `user_dense_feats_{fid}` 共享相同 fid 时，它们通常共同描述同一实体或信号。
 
-### User Dense Features (10 columns)
+## 物品特征
 
-- `user_dense_feats_{61-66, 87, 89-91}`: Array `list<float>`, total 10 columns.
+- `item_int_feats_{5-10,12-13,16,81,83-85}`：标量 `int64`，共 13 列。
+- `item_int_feats_{11}`：数组 `list<int64>`，共 1 列。
 
+## 序列特征
 
-### Item Int Features (14 columns)
+| 行为域 | 列名范围 | 列数 |
+|---|---|---:|
+| domain A | `domain_a_seq_{38-46}` | 9 |
+| domain B | `domain_b_seq_{67-79,88}` | 14 |
+| domain C | `domain_c_seq_{27-37,47}` | 12 |
+| domain D | `domain_d_seq_{17-26}` | 10 |
 
-- `item_int_feats_{5-10, 12-13, 16, 81, 83-85}`: Scalar `int64`, total 13 columns.
-- `item_int_feats_{11}`: Array `list<int64>`, total 1 column.
-
-
-### Domain Sequence Features (45 columns)
-
-`list<int64>` sequences from 4 behavioral domains:
-
-- `domain_a_seq_{38-46}`: 9 columns
-- `domain_b_seq_{67-79, 88}`: 14 columns
-- `domain_c_seq_{27-37, 47}`: 12 columns
-- `domain_d_seq_{17-26}`: 10 columns
-
----
-
-## Usage
+## 读取示例
 
 ```python
-import pyarrow.parquet as pq
 import pandas as pd
 
-# Read the parquet file
 df = pd.read_parquet("demo_1000.parquet")
-
 print(df.shape)       # (1000, 120)
-print(df.columns)     # ['user_id', 'item_id', 'label_type', ...]
+print(df.columns)
 ```
 
-With Hugging Face `datasets`:
-```python
-from datasets import load_dataset
+## 注意
 
-ds = load_dataset("TAAC2026/data_sample_1000")
-print(ds)
-```
+demo 数据只用于结构理解。平台正式训练数据包含 `schema.json`，训练和 eval 都应以平台数据目录中的 schema 为准。
